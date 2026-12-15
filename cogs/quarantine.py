@@ -1,187 +1,294 @@
 
-import discord
-from discord.ext import commands
+import json
 import aiosqlite
+import discord
 
+from discord.ext import commands
 from config import Config
 
 
 class Quarantine(commands.Cog):
-
     def __init__(self, bot):
         self.bot = bot
 
-    async def get_role(self, guild):
+    async def get_connection(self):
+        return await aiosqlite.connect(Config.DATABASE_PATH)
 
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            cursor = await db.execute("""
-                SELECT quarantine_role
-                FROM guild_config
-                WHERE guild_id = ?
-            """, (guild.id,))
+    async def get_quarantine_role(self, guild):
+        async with await self.get_connection() as db:
+            async with db.execute(
+                "SELECT quarantine_role FROM guild_config WHERE guild_id = ?",
+                (guild.id,)
+            ) as cursor:
+                row = await cursor.fetchone()
 
-            result = await cursor.fetchone()
+        if row and row[0]:
+            role = guild.get_role(row[0])
+            if role:
+                return role
 
-        if result and result[0]:
-            return guild.get_role(result[0])
+        role = discord.utils.get(guild.roles, name="Penitent Quarantine")
 
-        return discord.utils.get(
-            guild.roles,
-            name="Penitent Quarantine"
-        )
+        if role is None:
+            role = await guild.create_role(
+                name="Penitent Quarantine",
+                reason="Penitent quarantine role setup"
+            )
 
-    async def create_role(self, guild):
-
-        role = await self.get_role(guild)
-
-        if role:
-            return role
-
-        role = await guild.create_role(
-            name="Penitent Quarantine",
-            reason="Penitent quarantine setup"
-        )
-
-        for channel in guild.channels:
-            try:
-                await channel.set_permissions(
-                    role,
-                    view_channel=False
-                )
-
-            except discord.Forbidden:
-                pass
-
-        return role
-
-    @commands.command()
-    @commands.guild_only()
-    @commands.has_permissions(manage_roles=True)
-    async def setupquarantine(self, ctx):
-
-        role = await self.create_role(ctx.guild)
-
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            await db.execute("""
-                INSERT INTO guild_config
-                (guild_id, quarantine_role)
+        async with await self.get_connection() as db:
+            await db.execute(
+                """
+                INSERT INTO guild_config (guild_id, quarantine_role)
                 VALUES (?, ?)
                 ON CONFLICT(guild_id)
                 DO UPDATE SET quarantine_role = excluded.quarantine_role
-            """, (ctx.guild.id, role.id))
-
+                """,
+                (guild.id, role.id)
+            )
             await db.commit()
+
+        return role
+
+    def can_manage_target(self, ctx, member):
+        if member.id == ctx.guild.owner_id:
+            return False
+
+        if member.id == ctx.author.id:
+            return False
+
+        if member.id == self.bot.user.id:
+            return False
+
+        if member.top_role >= ctx.author.top_role:
+            return False
+
+        if member.top_role >= ctx.guild.me.top_role:
+            return False
+
+        return True
+
+    async def save_roles(self, guild_id, member, moderator_id):
+        role_ids = [
+            role.id
+            for role in member.roles
+            if role != member.guild.default_role
+            and not role.managed
+        ]
+
+        async with await self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT user_id FROM quarantine_role_backup
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (guild_id, member.id)
+            ) as cursor:
+                existing = await cursor.fetchone()
+
+            if existing:
+                return False
+
+            await db.execute(
+                """
+                INSERT INTO quarantine_role_backup
+                (guild_id, user_id, role_ids, moderator_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    member.id,
+                    json.dumps(role_ids),
+                    moderator_id
+                )
+            )
+            await db.commit()
+
+        return True
+
+    async def delete_backup(self, guild_id, user_id):
+        async with await self.get_connection() as db:
+            await db.execute(
+                """
+                DELETE FROM quarantine_role_backup
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (guild_id, user_id)
+            )
+            await db.commit()
+
+    @commands.command(name="setupquarantine")
+    @commands.has_permissions(manage_roles=True)
+    @commands.bot_has_permissions(manage_roles=True)
+    async def setup_quarantine(self, ctx):
+        role = await self.get_quarantine_role(ctx.guild)
+
+        if role >= ctx.guild.me.top_role:
+            return await ctx.send(
+                "❌ Move the Penitent Quarantine role below the bot's highest role."
+            )
 
         await ctx.send(
             f"✅ Quarantine role configured: {role.mention}\n"
-            "Review channel permissions before using quarantine."
+            "Now configure this role's channel permissions manually. "
+            "For example, deny View Channel in your normal channels and "
+            "allow access to a dedicated quarantine channel."
         )
 
-    @commands.command()
-    @commands.guild_only()
+    @commands.command(name="quarantine")
     @commands.has_permissions(manage_roles=True)
-    async def quarantine(
-        self,
-        ctx,
-        member: discord.Member,
-        *,
-        reason="No reason provided"
-    ):
-
-        if member.id in (ctx.author.id, self.bot.user.id, ctx.guild.owner_id):
-            return await ctx.send("❌ This member cannot be quarantined.")
-
-        if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
-            return await ctx.send("❌ Your role must be higher than the target's.")
-
-        if member.top_role >= ctx.guild.me.top_role:
-            return await ctx.send("❌ My role must be higher than the target's.")
-
-        if await self.get_role(ctx.guild) is None:
+    @commands.bot_has_permissions(manage_roles=True)
+    async def quarantine(self, ctx, member: discord.Member, *, reason="No reason provided"):
+        if not self.can_manage_target(ctx, member):
             return await ctx.send(
-                "❌ Run `?setupquarantine` first."
+                "❌ You cannot quarantine this member because of role hierarchy or target restrictions."
             )
 
-        role = await self.get_role(ctx.guild)
+        quarantine_role = await self.get_quarantine_role(ctx.guild)
 
-        if role >= ctx.guild.me.top_role:
+        if quarantine_role >= ctx.guild.me.top_role:
             return await ctx.send(
-                "❌ Move my role above the quarantine role."
+                "❌ Move the quarantine role below the bot's highest role."
             )
 
-        if role in member.roles:
-            return await ctx.send(
-                "❌ This member is already quarantined."
-            )
+        if quarantine_role in member.roles:
+            return await ctx.send("❌ This member is already quarantined.")
 
-        await member.add_roles(
-            role,
-            reason=f"{ctx.author}: {reason}"
+        saved = await self.save_roles(
+            ctx.guild.id,
+            member,
+            ctx.author.id
         )
 
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            await db.execute("""
-                INSERT OR REPLACE INTO quarantine_records
-                (guild_id, user_id, moderator_id, reason)
-                VALUES (?, ?, ?, ?)
-            """, (
-                ctx.guild.id,
-                member.id,
-                ctx.author.id,
-                reason
-            ))
+        if not saved:
+            return await ctx.send(
+                "❌ A role backup already exists for this member. "
+                "Use `?unquarantine` to restore them first."
+            )
 
-            await db.commit()
+        removable_roles = [
+            role for role in member.roles
+            if role != ctx.guild.default_role
+            and not role.managed
+            and role < ctx.guild.me.top_role
+        ]
+
+        try:
+            if removable_roles:
+                await member.remove_roles(
+                    *removable_roles,
+                    reason=f"Quarantined by {ctx.author}: {reason}"
+                )
+
+            await member.add_roles(
+                quarantine_role,
+                reason=f"Quarantined by {ctx.author}: {reason}"
+            )
+
+        except discord.HTTPException:
+            # Attempt to restore roles if the quarantine operation fails.
+            try:
+                await member.remove_roles(quarantine_role)
+                if removable_roles:
+                    await member.add_roles(*removable_roles)
+            except discord.HTTPException:
+                pass
+
+            await self.delete_backup(ctx.guild.id, member.id)
+
+            return await ctx.send(
+                "❌ Quarantine failed. Check the bot's Manage Roles permission "
+                "and role hierarchy."
+            )
 
         await ctx.send(
-            f"🔒 **{member}** has been quarantined.\n"
-            f"**Reason:** {reason}"
+            f"🔒 **Member quarantined**\n"
+            f"**Member:** {member.mention}\n"
+            f"**Moderator:** {ctx.author.mention}\n"
+            f"**Reason:** {reason}\n"
+            f"**Roles backed up:** {len(removable_roles)}"
         )
 
-    @commands.command()
-    @commands.guild_only()
+    @commands.command(name="unquarantine")
     @commands.has_permissions(manage_roles=True)
-    async def unquarantine(
-        self,
-        ctx,
-        member: discord.Member,
-        *,
-        reason="No reason provided"
-    ):
+    @commands.bot_has_permissions(manage_roles=True)
+    async def unquarantine(self, ctx, member: discord.Member):
+        quarantine_role = await self.get_quarantine_role(ctx.guild)
 
-        role = await self.get_role(ctx.guild)
+        if quarantine_role not in member.roles:
+            return await ctx.send("❌ This member is not quarantined.")
 
-        if role is None:
-            return await ctx.send(
-                "❌ Quarantine role not configured."
-            )
-
-        if role not in member.roles:
-            return await ctx.send(
-                "❌ This member isn't quarantined."
-            )
-
-        if role >= ctx.guild.me.top_role:
-            return await ctx.send(
-                "❌ Move my role above the quarantine role."
-            )
-
-        await member.remove_roles(
-            role,
-            reason=f"{ctx.author}: {reason}"
-        )
-
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            await db.execute("""
-                DELETE FROM quarantine_records
+        async with await self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT role_ids FROM quarantine_role_backup
                 WHERE guild_id = ? AND user_id = ?
-            """, (ctx.guild.id, member.id))
+                """,
+                (ctx.guild.id, member.id)
+            ) as cursor:
+                row = await cursor.fetchone()
 
-            await db.commit()
+        if not row:
+            try:
+                await member.remove_roles(
+                    quarantine_role,
+                    reason=f"Unquarantined by {ctx.author}"
+                )
+            except discord.HTTPException:
+                return await ctx.send("❌ Could not remove the quarantine role.")
+
+            return await ctx.send(
+                "⚠️ Quarantine role removed, but no role backup was found. "
+                "Original roles could not be restored."
+            )
+
+        try:
+            saved_role_ids = json.loads(row[0])
+        except (json.JSONDecodeError, TypeError):
+            return await ctx.send(
+                "❌ The saved role backup is invalid. No roles were changed."
+            )
+
+        roles_to_restore = []
+
+        for role_id in saved_role_ids:
+            role = ctx.guild.get_role(role_id)
+
+            if role is None:
+                continue
+
+            if role.managed or role == ctx.guild.default_role:
+                continue
+
+            if role >= ctx.guild.me.top_role:
+                continue
+
+            roles_to_restore.append(role)
+
+        try:
+            await member.remove_roles(
+                quarantine_role,
+                reason=f"Unquarantined by {ctx.author}"
+            )
+
+            if roles_to_restore:
+                await member.add_roles(
+                    *roles_to_restore,
+                    reason=f"Role restoration by {ctx.author}"
+                )
+
+        except discord.HTTPException:
+            return await ctx.send(
+                "❌ Role restoration failed. The backup has been preserved. "
+                "Check the bot's role permissions and hierarchy, then retry."
+            )
+
+        await self.delete_backup(ctx.guild.id, member.id)
 
         await ctx.send(
-            f"🔓 **{member}** has been released from quarantine.\n"
-            f"**Reason:** {reason}"
+            f"🔓 **Member unquarantined**\n"
+            f"**Member:** {member.mention}\n"
+            f"**Moderator:** {ctx.author.mention}\n"
+            f"**Roles restored:** {len(roles_to_restore)}"
         )
 
 

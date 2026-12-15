@@ -112,7 +112,11 @@ class AntiNuke(commands.Cog):
         return None
 
     async def record_action(self, guild, action):
-        user = await self.inspect_audit_log(guild, action)
+
+    if guild.id not in getattr(self.bot, "antinuke_enabled", set()):
+        return
+
+    user = await self.inspect_audit_log(guild, action)
 
         if user is None or self.is_protected(user):
             return

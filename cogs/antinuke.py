@@ -1,21 +1,17 @@
 
 import time
-from collections import defaultdict, deque
-
 import discord
+import aiosqlite
+
+from collections import defaultdict, deque
 from discord.ext import commands
+from config import Config
 
 
 class AntiNuke(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-
         self.action_history = defaultdict(deque)
-
-        self.threshold = 4
-        self.window = 10
-
-        self.protected_users = set()
 
         self.monitored_actions = {
             discord.AuditLogAction.channel_delete,
@@ -27,28 +23,75 @@ class AntiNuke(commands.Cog):
             discord.AuditLogAction.webhook_delete,
         }
 
-    def is_protected(self, user):
-        return (
-            user.id in self.protected_users
-            or user.guild_permissions.administrator
-        )
-
-    async def get_log_channel(self, guild):
-        # Uses the existing guild_config table.
-        import aiosqlite
-        from config import Config
-
+    async def get_config(self, guild_id):
         async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            async with db.execute(
-                "SELECT log_channel FROM guild_config WHERE guild_id = ?",
-                (guild.id,)
-            ) as cursor:
+            async with db.execute("""
+                SELECT enabled, action_threshold, action_window
+                FROM antinuke_config
+                WHERE guild_id = ?
+            """, (guild_id,)) as cursor:
                 row = await cursor.fetchone()
 
-        if row and row[0]:
-            return guild.get_channel(row[0])
+        return row or (0, 4, 10)
 
-        return None
+    async def update_config(self, guild_id, column, value):
+        allowed = {
+            "enabled",
+            "action_threshold",
+            "action_window"
+        }
+
+        if column not in allowed:
+            return
+
+        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
+            await db.execute("""
+                INSERT OR IGNORE INTO antinuke_config (guild_id)
+                VALUES (?)
+            """, (guild_id,))
+
+            await db.execute(
+                f"UPDATE antinuke_config SET {column} = ? WHERE guild_id = ?",
+                (value, guild_id)
+            )
+
+            await db.commit()
+
+    async def is_protected(self, guild_id, user_id):
+        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
+            async with db.execute("""
+                SELECT 1 FROM antinuke_protected
+                WHERE guild_id = ? AND user_id = ?
+            """, (guild_id, user_id)) as cursor:
+                return await cursor.fetchone() is not None
+
+    async def add_protected(self, guild_id, user_id):
+        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
+            await db.execute("""
+                INSERT OR IGNORE INTO antinuke_protected
+                (guild_id, user_id)
+                VALUES (?, ?)
+            """, (guild_id, user_id))
+            await db.commit()
+
+    async def remove_protected(self, guild_id, user_id):
+        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
+            await db.execute("""
+                DELETE FROM antinuke_protected
+                WHERE guild_id = ? AND user_id = ?
+            """, (guild_id, user_id))
+            await db.commit()
+
+    async def get_log_channel(self, guild):
+        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
+            async with db.execute("""
+                SELECT security_log_channel
+                FROM guild_config
+                WHERE guild_id = ?
+            """, (guild.id,)) as cursor:
+                row = await cursor.fetchone()
+
+        return guild.get_channel(row[0]) if row and row[0] else None
 
     async def log_action(self, guild, user, action, count):
         channel = await self.get_log_channel(guild)
@@ -59,29 +102,21 @@ class AntiNuke(commands.Cog):
         embed = discord.Embed(
             title="Penitent | Anti-Nuke Alert",
             description="Suspicious administrative activity detected.",
-            color=discord.Color.red()
+            color=discord.Color.red(),
+            timestamp=discord.utils.utcnow()
         )
 
         embed.add_field(
             name="Executor",
-            value=f"{user.mention} (`{user.id}`)",
+            value=f"{user} (`{user.id}`)",
             inline=False
         )
 
-        embed.add_field(
-            name="Action",
-            value=str(action),
-            inline=True
-        )
-
-        embed.add_field(
-            name="Recent actions",
-            value=str(count),
-            inline=True
-        )
+        embed.add_field(name="Action", value=str(action))
+        embed.add_field(name="Recent Actions", value=str(count))
 
         embed.set_footer(
-            text="Detection only. Review the audit log before taking action."
+            text="Review the audit log before taking action."
         )
 
         try:
@@ -95,30 +130,33 @@ class AntiNuke(commands.Cog):
                 limit=5,
                 action=action
             ):
-                if entry.user is None:
-                    continue
+                age = (
+                    discord.utils.utcnow() - entry.created_at
+                ).total_seconds()
 
-                # Audit entries can arrive slightly after the event.
-                if (discord.utils.utcnow() - entry.created_at).total_seconds() > 15:
-                    continue
+                if age <= 15 and entry.user:
+                    return entry.user
 
-                return entry.user
-
-        except discord.Forbidden:
-            return None
-        except discord.HTTPException:
+        except (discord.Forbidden, discord.HTTPException):
             return None
 
         return None
 
     async def record_action(self, guild, action):
+        enabled, threshold, window = await self.get_config(guild.id)
 
-    if guild.id not in getattr(self.bot, "antinuke_enabled", set()):
-        return
+        if not enabled:
+            return
 
-    user = await self.inspect_audit_log(guild, action)
+        user = await self.inspect_audit_log(guild, action)
 
-        if user is None or self.is_protected(user):
+        if user is None:
+            return
+
+        if user.bot:
+            return
+
+        if await self.is_protected(guild.id, user.id):
             return
 
         key = (guild.id, user.id, action)
@@ -127,18 +165,16 @@ class AntiNuke(commands.Cog):
         history = self.action_history[key]
         history.append(now)
 
-        while history and now - history[0] > self.window:
+        while history and now - history[0] > window:
             history.popleft()
 
-        if len(history) >= self.threshold:
+        if len(history) >= threshold:
             await self.log_action(
                 guild,
                 user,
                 action,
                 len(history)
             )
-
-            # Clear the counter to avoid repeated alert spam.
             history.clear()
 
     @commands.Cog.listener()
@@ -185,30 +221,72 @@ class AntiNuke(commands.Cog):
         if setting not in ("on", "off"):
             return await ctx.send("Usage: `?antinuke on/off`")
 
-        # This first version toggles monitoring for this running session.
-        if setting == "on":
-            self.bot.antinuke_enabled = getattr(
-                self.bot, "antinuke_enabled", set()
-            )
-            self.bot.antinuke_enabled.add(ctx.guild.id)
-            await ctx.send("Anti-Nuke monitoring enabled.")
-        else:
-            enabled = getattr(self.bot, "antinuke_enabled", set())
-            enabled.discard(ctx.guild.id)
-            self.bot.antinuke_enabled = enabled
-            await ctx.send("Anti-Nuke monitoring disabled.")
+        await self.update_config(
+            ctx.guild.id,
+            "enabled",
+            1 if setting == "on" else 0
+        )
+
+        await ctx.send(f"Anti-Nuke **{setting.upper()}**.")
+
+    @commands.command()
+    @commands.has_permissions(administrator=True)
+    async def nukethreshold(self, ctx, amount: int):
+        if not 2 <= amount <= 20:
+            return await ctx.send("Choose a threshold between 2 and 20.")
+
+        await self.update_config(
+            ctx.guild.id,
+            "action_threshold",
+            amount
+        )
+
+        await ctx.send(f"Anti-Nuke threshold set to **{amount} actions**.")
+
+    @commands.command()
+    @commands.has_permissions(administrator=True)
+    async def nukewindow(self, ctx, seconds: int):
+        if not 5 <= seconds <= 60:
+            return await ctx.send("Choose a window between 5 and 60 seconds.")
+
+        await self.update_config(
+            ctx.guild.id,
+            "action_window",
+            seconds
+        )
+
+        await ctx.send(f"Anti-Nuke window set to **{seconds} seconds**.")
 
     @commands.command()
     @commands.has_permissions(administrator=True)
     async def antinukeprotect(self, ctx, member: discord.Member):
-        self.protected_users.add(member.id)
+        await self.add_protected(ctx.guild.id, member.id)
         await ctx.send(f"{member.mention} added to the protection list.")
 
     @commands.command()
     @commands.has_permissions(administrator=True)
     async def antinukeunprotect(self, ctx, member: discord.Member):
-        self.protected_users.discard(member.id)
+        await self.remove_protected(ctx.guild.id, member.id)
         await ctx.send(f"{member.mention} removed from the protection list.")
+
+    @commands.command()
+    @commands.has_permissions(administrator=True)
+    async def nukestatus(self, ctx):
+        enabled, threshold, window = await self.get_config(ctx.guild.id)
+
+        embed = discord.Embed(
+            title="Penitent | Anti-Nuke",
+            color=discord.Color.dark_grey()
+        )
+
+        embed.add_field(
+            name="Monitoring",
+            value="Enabled" if enabled else "Disabled"
+        )
+        embed.add_field(name="Action Threshold", value=str(threshold))
+        embed.add_field(name="Detection Window", value=f"{window} seconds")
+
+        await ctx.send(embed=embed)
 
 
 async def setup(bot):

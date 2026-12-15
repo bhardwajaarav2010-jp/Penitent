@@ -1,9 +1,10 @@
 
 import time
+from collections import defaultdict, deque
+
 import discord
 import aiosqlite
 
-from collections import defaultdict, deque
 from discord.ext import commands
 from config import Config
 
@@ -11,20 +12,43 @@ from config import Config
 class AntiRaid(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.joins = defaultdict(deque)
+        self.join_history = defaultdict(deque)
+        self.alert_cooldowns = {}
+
+    # ==========================================
+    # DATABASE
+    # ==========================================
 
     async def get_config(self, guild_id):
         async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            async with db.execute("""
-                SELECT enabled, join_threshold, join_window, lockdown_active
+            cursor = await db.execute(
+                """
+                SELECT enabled, join_threshold, join_window,
+                       lockdown_active
                 FROM antiraid_config
                 WHERE guild_id = ?
-            """, (guild_id,)) as cursor:
-                row = await cursor.fetchone()
+                """,
+                (guild_id,)
+            )
 
-        return row or (0, 8, 10, 0)
+            row = await cursor.fetchone()
 
-    async def update_config(self, guild_id, column, value):
+        if not row:
+            return {
+                "enabled": 0,
+                "join_threshold": 8,
+                "join_window": 10,
+                "lockdown_active": 0
+            }
+
+        return {
+            "enabled": row[0],
+            "join_threshold": row[1],
+            "join_window": row[2],
+            "lockdown_active": row[3]
+        }
+
+    async def update_config(self, guild_id, setting, value):
         allowed = {
             "enabled",
             "join_threshold",
@@ -32,92 +56,213 @@ class AntiRaid(commands.Cog):
             "lockdown_active"
         }
 
-        if column not in allowed:
+        if setting not in allowed:
             return
 
         async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            await db.execute("""
-                INSERT OR IGNORE INTO antiraid_config (guild_id)
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO antiraid_config
+                (guild_id)
                 VALUES (?)
-            """, (guild_id,))
+                """,
+                (guild_id,)
+            )
 
             await db.execute(
-                f"UPDATE antiraid_config SET {column} = ? WHERE guild_id = ?",
+                f"""
+                UPDATE antiraid_config
+                SET {setting} = ?
+                WHERE guild_id = ?
+                """,
                 (value, guild_id)
             )
 
             await db.commit()
 
-    async def activate_lockdown(self, guild, reason):
-        _, _, _, already_locked = await self.get_config(guild.id)
+    # ==========================================
+    # SECURITY LOGGING
+    # ==========================================
 
-        if already_locked:
+    async def security_log(self, guild, title, description):
+        security_cog = self.bot.get_cog("SecurityLogs")
+
+        if security_cog:
+            await security_cog.send_security_log(
+                guild,
+                title,
+                description
+            )
             return
 
-        await self.update_config(guild.id, "lockdown_active", 1)
+        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
+            cursor = await db.execute(
+                """
+                SELECT security_log_channel
+                FROM guild_config
+                WHERE guild_id = ?
+                """,
+                (guild.id,)
+            )
 
-        channel = guild.system_channel
+            row = await cursor.fetchone()
 
-        if channel:
-            try:
-                await channel.send(
-                    "**Penitent Security Alert**\n"
-                    "Raid detection triggered. Administrators should "
-                    "review server activity."
-                )
-            except discord.Forbidden:
-                pass
+        if not row or not row[0]:
+            return
 
-        # This version alerts administrators rather than changing
-        # permissions across every channel automatically.
-        print(f"[ANTIRAID] {guild.name}: {reason}")
+        channel = guild.get_channel(row[0])
+
+        if not channel:
+            return
+
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=discord.Color.dark_red(),
+            timestamp=discord.utils.utcnow()
+        )
+
+        try:
+            await channel.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    # ==========================================
+    # JOIN DETECTION
+    # ==========================================
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
-        if member.bot:
-            return
+        guild = member.guild
 
-        enabled, threshold, window, _ = await self.get_config(
-            member.guild.id
-        )
+        config = await self.get_config(guild.id)
 
-        if not enabled:
+        if not config["enabled"]:
             return
 
         now = time.monotonic()
-        history = self.joins[member.guild.id]
+        history = self.join_history[guild.id]
+
         history.append(now)
+
+        window = config["join_window"]
 
         while history and now - history[0] > window:
             history.popleft()
 
-        if len(history) >= threshold:
-            await self.activate_lockdown(
-                member.guild,
-                f"{len(history)} joins within {window} seconds"
+        join_count = len(history)
+        threshold = config["join_threshold"]
+
+        if join_count < threshold:
+            return
+
+        last_alert = self.alert_cooldowns.get(guild.id, 0)
+
+        if now - last_alert < 60:
+            return
+
+        self.alert_cooldowns[guild.id] = now
+
+        await self.security_log(
+            guild,
+            "Anti-Raid Alert",
+            (
+                f"**New member:** {member.mention}\n"
+                f"**Recent joins:** {join_count}\n"
+                f"**Threshold:** {threshold}\n"
+                f"**Window:** {window} seconds\n\n"
+                "Unusual join activity detected. "
+                "Staff should review the server."
             )
+        )
 
-    @commands.command()
+    # ==========================================
+    # COMMANDS
+    # ==========================================
+
+    @commands.group(
+        name="antiraid",
+        invoke_without_command=True
+    )
     @commands.has_permissions(administrator=True)
-    async def antiraid(self, ctx, setting: str):
-        setting = setting.lower()
+    async def antiraid(self, ctx):
+        config = await self.get_config(ctx.guild.id)
 
-        if setting not in ("on", "off"):
-            return await ctx.send("Usage: `?antiraid on/off`")
+        embed = discord.Embed(
+            title="Penitent Anti-Raid",
+            color=discord.Color.dark_red()
+        )
 
+        embed.add_field(
+            name="Status",
+            value="Enabled" if config["enabled"] else "Disabled",
+            inline=True
+        )
+
+        embed.add_field(
+            name="Join Threshold",
+            value=config["join_threshold"],
+            inline=True
+        )
+
+        embed.add_field(
+            name="Time Window",
+            value=f"{config['join_window']} seconds",
+            inline=True
+        )
+
+        embed.add_field(
+            name="Lockdown Status",
+            value=(
+                "Active" if config["lockdown_active"]
+                else "Inactive"
+            ),
+            inline=True
+        )
+
+        await ctx.send(embed=embed)
+
+    @antiraid.command(name="on")
+    @commands.has_permissions(administrator=True)
+    async def antiraid_on(self, ctx):
         await self.update_config(
             ctx.guild.id,
             "enabled",
-            1 if setting == "on" else 0
+            1
         )
 
-        await ctx.send(f"Anti-Raid **{setting.upper()}**.")
+        await ctx.send("Anti-Raid detection enabled.")
 
-    @commands.command()
+        await self.security_log(
+            ctx.guild,
+            "Anti-Raid Enabled",
+            f"Enabled by {ctx.author.mention}."
+        )
+
+    @antiraid.command(name="off")
+    @commands.has_permissions(administrator=True)
+    async def antiraid_off(self, ctx):
+        await self.update_config(
+            ctx.guild.id,
+            "enabled",
+            0
+        )
+
+        await ctx.send("Anti-Raid detection disabled.")
+
+        await self.security_log(
+            ctx.guild,
+            "Anti-Raid Disabled",
+            f"Disabled by {ctx.author.mention}."
+        )
+
+    @commands.command(name="raidthreshold")
     @commands.has_permissions(administrator=True)
     async def raidthreshold(self, ctx, amount: int):
-        if not 3 <= amount <= 30:
-            return await ctx.send("Choose a threshold between 3 and 30.")
+        if not 3 <= amount <= 100:
+            return await ctx.send(
+                "Threshold must be between 3 and 100."
+            )
 
         await self.update_config(
             ctx.guild.id,
@@ -125,13 +270,17 @@ class AntiRaid(commands.Cog):
             amount
         )
 
-        await ctx.send(f"Raid threshold set to **{amount} joins**.")
+        await ctx.send(
+            f"Join threshold set to **{amount} members**."
+        )
 
-    @commands.command()
+    @commands.command(name="raidwindow")
     @commands.has_permissions(administrator=True)
     async def raidwindow(self, ctx, seconds: int):
-        if not 5 <= seconds <= 60:
-            return await ctx.send("Choose a window between 5 and 60 seconds.")
+        if not 5 <= seconds <= 120:
+            return await ctx.send(
+                "Time window must be between 5 and 120 seconds."
+            )
 
         await self.update_config(
             ctx.guild.id,
@@ -139,43 +288,49 @@ class AntiRaid(commands.Cog):
             seconds
         )
 
-        await ctx.send(f"Raid detection window set to **{seconds} seconds**.")
+        await ctx.send(
+            f"Join detection window set to **{seconds} seconds**."
+        )
 
-    @commands.command()
+    @commands.command(name="raidstatus")
     @commands.has_permissions(administrator=True)
     async def raidstatus(self, ctx):
-        enabled, threshold, window, locked = await self.get_config(
-            ctx.guild.id
-        )
+        config = await self.get_config(ctx.guild.id)
+
+        history = self.join_history[ctx.guild.id]
 
         embed = discord.Embed(
-            title="Penitent | Anti-Raid",
-            color=discord.Color.dark_grey()
+            title="Anti-Raid Status",
+            color=discord.Color.dark_red()
         )
 
         embed.add_field(
-            name="Monitoring",
-            value="Enabled" if enabled else "Disabled"
+            name="Enabled",
+            value="Yes" if config["enabled"] else "No",
+            inline=True
         )
 
         embed.add_field(
-            name="Join Threshold",
-            value=str(threshold)
+            name="Recent Joins",
+            value=len(history),
+            inline=True
         )
 
         embed.add_field(
-            name="Detection Window",
-            value=f"{window} seconds"
+            name="Threshold",
+            value=config["join_threshold"],
+            inline=True
         )
 
         embed.add_field(
-            name="Lockdown Alert",
-            value="Active" if locked else "Inactive"
+            name="Window",
+            value=f"{config['join_window']} seconds",
+            inline=True
         )
 
         await ctx.send(embed=embed)
 
-    @commands.command()
+    @commands.command(name="raidreset")
     @commands.has_permissions(administrator=True)
     async def raidreset(self, ctx):
         await self.update_config(
@@ -184,7 +339,17 @@ class AntiRaid(commands.Cog):
             0
         )
 
-        await ctx.send("Anti-Raid alert status reset.")
+        self.join_history[ctx.guild.id].clear()
+
+        await ctx.send(
+            "Anti-Raid detection history cleared."
+        )
+
+        await self.security_log(
+            ctx.guild,
+            "Anti-Raid Reset",
+            f"Reset by {ctx.author.mention}."
+        )
 
 
 async def setup(bot):

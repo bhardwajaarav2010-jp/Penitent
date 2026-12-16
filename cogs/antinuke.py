@@ -6,18 +6,13 @@ import aiosqlite
 import discord
 from discord.ext import commands
 
-import database
 from config import Config
 
 
 class AntiNuke(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-
-        # Recent actions are tracked per server and executor.
         self.action_history = defaultdict(deque)
-
-        # Prevent repeated alerts for the same burst.
         self.alert_cooldowns = {}
 
     # --------------------------------------------------
@@ -97,8 +92,7 @@ class AntiNuke(commands.Cog):
             """)
 
             cursor = await db.execute("""
-                SELECT 1
-                FROM antinuke_protected
+                SELECT 1 FROM antinuke_protected
                 WHERE guild_id = ? AND user_id = ?
             """, (guild_id, user_id))
 
@@ -148,8 +142,8 @@ class AntiNuke(commands.Cog):
                     color=discord.Color.orange()
                 )
                 return
-            except Exception:
-                pass
+            except Exception as error:
+                print(f"[AntiNuke] Security cog error: {error}")
 
         try:
             async with await self.get_connection() as db:
@@ -216,12 +210,12 @@ class AntiNuke(commands.Cog):
         return None
 
     async def process_action(self, guild, action, target, action_name):
+        if target is None:
+            return
+
         enabled, threshold, window = await self.get_config(guild.id)
 
         if not enabled:
-            return
-
-        if not target:
             return
 
         entry = await self.find_audit_entry(
@@ -235,10 +229,7 @@ class AntiNuke(commands.Cog):
 
         executor = entry.user
 
-        if executor.bot:
-            return
-
-        if executor.id == guild.owner_id:
+        if executor.bot or executor.id == guild.owner_id:
             return
 
         if await self.is_protected(guild.id, executor.id):
@@ -246,7 +237,6 @@ class AntiNuke(commands.Cog):
 
         now = time.monotonic()
         key = (guild.id, executor.id)
-
         history = self.action_history[key]
 
         while history and now - history[0] > window:
@@ -257,13 +247,12 @@ class AntiNuke(commands.Cog):
         if len(history) < threshold:
             return
 
-        cooldown_key = (guild.id, executor.id)
-        last_alert = self.alert_cooldowns.get(cooldown_key, 0)
+        last_alert = self.alert_cooldowns.get(key, 0)
 
         if now - last_alert < window:
             return
 
-        self.alert_cooldowns[cooldown_key] = now
+        self.alert_cooldowns[key] = now
 
         await self.send_security_log(
             guild,
@@ -272,14 +261,12 @@ class AntiNuke(commands.Cog):
                 f"**Executor:** {executor.mention} (`{executor.id}`)\n"
                 f"**Action:** {action_name}\n"
                 f"**Recent actions:** {len(history)}\n"
-                f"**Detection threshold:** {threshold} actions "
+                f"**Threshold:** {threshold} actions "
                 f"within {window} seconds\n\n"
-                "Penitent detected unusual administrative activity. "
-                "Review the server audit log."
+                "Review the server audit log to verify this activity."
             )
         )
 
-        # Clear the burst after alerting to avoid repeated alerts.
         history.clear()
 
     # --------------------------------------------------
@@ -332,9 +319,29 @@ class AntiNuke(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_member_ban(self, guild, user):
+        await self.process_action(
+            guild,
+            discord.AuditLogAction.ban,
+            user,
+            "Member Banned"
+        )
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member):
+        # A member leaving is not necessarily a kick.
+        # Only a matching kick audit entry is counted.
+        await self.process_action(
+            member.guild,
+            discord.AuditLogAction.kick,
+            member,
+            "Member Kicked"
+        )
+
+    @commands.Cog.listener()
     async def on_webhooks_update(self, channel):
-        # Discord's webhook update event does not identify the exact
-        # webhook or executor. Avoid attributing an action incorrectly.
+        # Discord does not identify the exact webhook action
+        # or executor in this gateway event.
         return
 
     # --------------------------------------------------
@@ -358,30 +365,26 @@ class AntiNuke(commands.Cog):
 
         embed.add_field(
             name="Status",
-            value="Enabled" if enabled else "Disabled",
-            inline=True
+            value="Enabled" if enabled else "Disabled"
         )
-
         embed.add_field(
-            name="Action Threshold",
-            value=str(threshold),
-            inline=True
+            name="Threshold",
+            value=str(threshold)
         )
-
         embed.add_field(
             name="Detection Window",
-            value=f"{window} seconds",
-            inline=True
+            value=f"{window} seconds"
         )
 
         embed.add_field(
-            name="Protection",
-            value="Detects and logs unusual administrative activity.",
+            name="Monitoring",
+            value=(
+                "Channels, roles, bans and kicks"
+            ),
             inline=False
         )
 
         embed.set_footer(text="Penitent Security System")
-
         await ctx.send(embed=embed)
 
     @antinuke.command(name="on")
@@ -437,13 +440,13 @@ class AntiNuke(commands.Cog):
     async def antinuke_protect(self, ctx, member: discord.Member):
         if member.id == ctx.guild.owner_id:
             return await ctx.send(
-                "The server owner is already excluded from Anti-Nuke checks."
+                "The server owner is already excluded."
             )
 
         await self.protect_user(ctx.guild.id, member.id)
 
         await ctx.send(
-            f"{member.mention} has been added to the Anti-Nuke protection list."
+            f"{member.mention} added to the protection list."
         )
 
     @commands.command(name="antinukeunprotect")
@@ -456,7 +459,7 @@ class AntiNuke(commands.Cog):
 
         if removed:
             await ctx.send(
-                f"{member.mention} has been removed from the protection list."
+                f"{member.mention} removed from the protection list."
             )
         else:
             await ctx.send(
@@ -488,17 +491,14 @@ class AntiNuke(commands.Cog):
             name="Monitoring",
             value="Enabled" if enabled else "Disabled"
         )
-
         embed.add_field(
             name="Threshold",
             value=str(threshold)
         )
-
         embed.add_field(
             name="Window",
             value=f"{window}s"
         )
-
         embed.add_field(
             name="Protected Users",
             value=str(row[0] if row else 0)

@@ -1,0 +1,13 @@
+from config import Config
+
+
+def is_bot_command(bot, message):
+    """True only when the message is a real bot command, not just text that starts with the prefix."""
+    prefix = Config.PREFIX
+
+    if not message.content.startswith(prefix):
+        return False
+
+    parts = message.content[len(prefix):].strip().split(maxsplit=1)
+
+    return bool(parts) and bot.get_command(parts[0]) is not None

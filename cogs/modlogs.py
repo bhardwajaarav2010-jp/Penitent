@@ -1,57 +1,95 @@
 
 import discord
-import aiosqlite
-
 from discord.ext import commands
-from config import Config
+
+import database
 
 
-class ModerationLogs(commands.Cog):
+class ModLogs(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    async def get_mod_channel(self, guild):
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            async with db.execute(
-                "SELECT mod_log_channel FROM guild_config WHERE guild_id = ?",
-                (guild.id,)
-            ) as cursor:
-                row = await cursor.fetchone()
+    async def get_log_channel(self, guild):
+        config = await database.get_guild_config(guild.id)
 
-        if row and row[0]:
-            return guild.get_channel(row[0])
+        if not config:
+            return None
 
-        return None
+        channel_id = config[2]
+
+        if not channel_id:
+            return None
+
+        channel = guild.get_channel(int(channel_id))
+
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(int(channel_id))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+
+        return channel
 
     async def send_mod_log(
-        self, guild, action, moderator, target, reason, case_id=None
+        self,
+        guild,
+        action,
+        moderator=None,
+        target=None,
+        reason="No reason provided.",
+        case_id=None
     ):
-        channel = await self.get_mod_channel(guild)
+        channel = await self.get_log_channel(guild)
 
-        if not channel:
-            return
+        if channel is None:
+            return False
+
+        colors = {
+            "Ban": discord.Color.red(),
+            "Unban": discord.Color.orange(),
+            "Kick": discord.Color.dark_red(),
+            "Timeout": discord.Color.orange(),
+            "Remove Timeout": discord.Color.green(),
+            "Warning": discord.Color.gold(),
+            "Clear Warnings": discord.Color.blue(),
+            "Purge": discord.Color.blurple(),
+        }
 
         embed = discord.Embed(
-            title=f"Penitent | {action}",
-            color=discord.Color.dark_red(),
+            title=f"Moderation: {action}",
+            color=colors.get(action, discord.Color.dark_grey()),
             timestamp=discord.utils.utcnow()
         )
 
-        embed.add_field(
-            name="Target",
-            value=f"{target} (`{target.id}`)",
-            inline=False
-        )
+        if target is not None:
+            target_name = getattr(target, "name", str(target))
+            target_id = getattr(target, "id", None)
 
-        embed.add_field(
-            name="Moderator",
-            value=f"{moderator} (`{moderator.id}`)",
-            inline=False
-        )
+            embed.add_field(
+                name="Target",
+                value=f"{target_name}\nID: `{target_id}`" if target_id else target_name,
+                inline=True
+            )
+
+        if moderator is not None:
+            moderator_name = getattr(moderator, "name", str(moderator))
+            moderator_id = getattr(moderator, "id", None)
+
+            embed.add_field(
+                name="Moderator",
+                value=f"{moderator_name}\nID: `{moderator_id}`" if moderator_id else moderator_name,
+                inline=True
+            )
+        else:
+            embed.add_field(
+                name="Moderator",
+                value="Unknown / System",
+                inline=True
+            )
 
         embed.add_field(
             name="Reason",
-            value=(reason or "No reason provided")[:1000],
+            value=str(reason)[:1024],
             inline=False
         )
 
@@ -62,70 +100,79 @@ class ModerationLogs(commands.Cog):
                 inline=True
             )
 
-        embed.set_footer(text="Penitent Moderation System")
+        embed.set_footer(text="Penitent Moderation Logs")
 
         try:
             await channel.send(embed=embed)
-        except discord.Forbidden:
-            pass
-        except discord.HTTPException:
-            pass
+            return True
+        except (discord.Forbidden, discord.HTTPException):
+            return False
 
-    @commands.command()
-    @commands.has_permissions(manage_guild=True)
-    async def setmodlogs(self, ctx, channel: discord.TextChannel):
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            await db.execute(
-                """
-                INSERT OR IGNORE INTO guild_config (guild_id)
-                VALUES (?)
-                """,
-                (ctx.guild.id,)
-            )
+    @commands.command(name="setmodlogs")
+    @commands.has_guild_permissions(manage_guild=True)
+    @commands.bot_has_permissions(send_messages=True, embed_links=True)
+    async def set_mod_logs(self, ctx, channel: discord.TextChannel):
+        await database.set_guild_config(
+            ctx.guild.id,
+            "mod_log_channel",
+            channel.id
+        )
 
-            await db.execute(
-                """
-                UPDATE guild_config
-                SET mod_log_channel = ?
-                WHERE guild_id = ?
-                """,
-                (channel.id, ctx.guild.id)
-            )
+        embed = discord.Embed(
+            title="Moderation Logs Configured",
+            description=f"Moderation logs will be sent to {channel.mention}.",
+            color=discord.Color.green()
+        )
 
-            await db.commit()
+        await ctx.send(embed=embed)
+
+    @commands.command(name="unsetmodlogs")
+    @commands.has_guild_permissions(manage_guild=True)
+    async def unset_mod_logs(self, ctx):
+        await database.set_guild_config(
+            ctx.guild.id,
+            "mod_log_channel",
+            None
+        )
 
         await ctx.send(
-            f"Moderation logs configured for {channel.mention}."
-        )
-
-    @commands.command()
-    @commands.has_permissions(manage_guild=True)
-    async def unsetmodlogs(self, ctx):
-        async with aiosqlite.connect(Config.DATABASE_PATH) as db:
-            await db.execute(
-                """
-                UPDATE guild_config
-                SET mod_log_channel = NULL
-                WHERE guild_id = ?
-                """,
-                (ctx.guild.id,)
+            embed=discord.Embed(
+                description="Moderation logging has been disabled.",
+                color=discord.Color.orange()
             )
-            await db.commit()
-
-        await ctx.send("Moderation logging disabled.")
-
-    @commands.Cog.listener()
-    async def on_member_ban(self, guild, user):
-        await self.send_mod_log(
-            guild, "Member Banned", None, user, "Check the audit log"
         )
 
-    @commands.Cog.listener()
-    async def on_member_unban(self, guild, user):
-        await self.send_mod_log(
-            guild, "Member Unbanned", None, user, "Check the audit log"
+    @commands.command(name="modlogs")
+    @commands.has_guild_permissions(manage_guild=True)
+    async def mod_logs_status(self, ctx):
+        channel = await self.get_log_channel(ctx.guild)
+
+        if channel is None:
+            description = "No valid moderation log channel is configured."
+        else:
+            description = f"Moderation logs are being sent to {channel.mention}."
+
+        await ctx.send(
+            embed=discord.Embed(
+                title="Moderation Log Settings",
+                description=description,
+                color=discord.Color.blurple()
+            )
         )
+
+    @set_mod_logs.error
+    @unset_mod_logs.error
+    @mod_logs_status.error
+    async def mod_logs_error(self, ctx, error):
+        if isinstance(error, commands.MissingPermissions):
+            await ctx.send("You need the **Manage Server** permission.")
+        elif isinstance(error, commands.MissingRequiredArgument):
+            await ctx.send("Usage: `?setmodlogs #channel`")
+        elif isinstance(error, commands.ChannelNotFound):
+            await ctx.send("I couldn't find that channel.")
+        else:
+            raise error
 
 
 async def setup(bot):
-    await bot.add_cog(ModerationLogs(bot))
+    await bot.add_cog(ModLogs(bot))

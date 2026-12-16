@@ -2,6 +2,8 @@
 import os
 import secrets
 import sqlite3
+import threading
+import time
 import requests
 
 from functools import wraps
@@ -37,11 +39,13 @@ DATABASE_PATH = os.getenv(
     "database/penitent.db"
 )
 
-PORT = int(os.getenv("PORT", "5000"))
+PORT = int(os.getenv("SERVER_PORT") or os.getenv("PORT") or "5000")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
 DISCORD_API = "https://discord.com/api/v10"
 user_tokens = {}
+guild_cache = {}
+CACHE_SECONDS = 60
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -106,7 +110,7 @@ def initialize_database():
     connection.execute("""
         CREATE TABLE IF NOT EXISTS automod_config (
             guild_id INTEGER PRIMARY KEY,
-            enabled INTEGER DEFAULT 1,
+            enabled INTEGER DEFAULT 0,
             anti_spam INTEGER DEFAULT 1,
             anti_links INTEGER DEFAULT 0,
             anti_mentions INTEGER DEFAULT 1,
@@ -118,7 +122,7 @@ def initialize_database():
         CREATE TABLE IF NOT EXISTS antiraid_config (
             guild_id INTEGER PRIMARY KEY,
             enabled INTEGER DEFAULT 0,
-            join_threshold INTEGER DEFAULT 5,
+            join_threshold INTEGER DEFAULT 10,
             join_window INTEGER DEFAULT 10,
             lockdown_active INTEGER DEFAULT 0
         )
@@ -311,16 +315,29 @@ def discord_request(
 
 
 def get_user_guilds():
-    token = user_tokens.get(session.get("user_id"))
+    user_id = session.get("user_id")
+    token = user_tokens.get(user_id)
 
     if not token:
         return []
 
-    return discord_request("/users/@me/guilds", token=token)
+    cached = guild_cache.get(user_id)
+
+    if cached and time.time() - cached[0] < CACHE_SECONDS:
+        return cached[1]
+
+    guilds = discord_request("/users/@me/guilds", token=token)
+    guild_cache[user_id] = (time.time(), guilds)
+    return guilds
 
 
 def get_manageable_guild(guild_id):
-    for guild in get_user_guilds():
+    try:
+        guilds = get_user_guilds()
+    except (RuntimeError, requests.RequestException):
+        return None
+
+    for guild in guilds:
         if str(guild["id"]) != str(guild_id):
             continue
 
@@ -374,8 +391,13 @@ def get_member(guild_id, user_id):
 def login_required(function):
     @wraps(function)
     def wrapper(*args, **kwargs):
-        if not session.get("user_id"):
+        user_id = session.get("user_id")
+
+        # The access token lives in server memory, so a restart means signing in again.
+        if not user_id or user_id not in user_tokens:
+            session.clear()
             return redirect(url_for("login"))
+
         return function(*args, **kwargs)
     return wrapper
 
@@ -458,7 +480,7 @@ def callback():
 
     code = request.args.get("code")
     state = request.args.get("state")
-    expected = session.get("oauth_state")
+    expected = session.pop("oauth_state", None)
 
     if not code or not state or not expected:
         return "Missing OAuth information.", 400
@@ -504,6 +526,7 @@ def logout():
 
     if user_id:
         user_tokens.pop(user_id, None)
+        guild_cache.pop(user_id, None)
 
     session.clear()
     return redirect(url_for("index"))
@@ -1679,6 +1702,22 @@ def security_page(guild_id):
 @app.errorhandler(404)
 def not_found(error):
     return "Page not found.", 404
+
+
+def start_in_thread():
+    """Run the dashboard next to the bot (called from bot.py)."""
+    thread = threading.Thread(
+        target=lambda: app.run(
+            host="0.0.0.0",
+            port=PORT,
+            debug=False,
+            use_reloader=False
+        ),
+        daemon=True,
+        name="PenitentDashboard"
+    )
+    thread.start()
+    print(f"[DASHBOARD] Listening on port {PORT}")
 
 
 if __name__ == "__main__":

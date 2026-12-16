@@ -130,6 +130,14 @@ def initialize_database():
         )
     """)
 
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS antinuke_protected (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
+
     connection.commit()
     connection.close()
 
@@ -182,6 +190,47 @@ def get_config(table, guild_id):
 
     connection.close()
     return dict(row) if row else {}
+
+
+def get_protected_users(guild_id):
+    connection = get_connection()
+
+    rows = connection.execute("""
+        SELECT user_id
+        FROM antinuke_protected
+        WHERE guild_id = ?
+        ORDER BY user_id
+    """, (guild_id,)).fetchall()
+
+    connection.close()
+    return [row["user_id"] for row in rows]
+
+
+def add_protected_user(guild_id, user_id):
+    connection = get_connection()
+
+    connection.execute("""
+        INSERT OR IGNORE INTO antinuke_protected (guild_id, user_id)
+        VALUES (?, ?)
+    """, (guild_id, user_id))
+
+    connection.commit()
+    connection.close()
+
+
+def remove_protected_user(guild_id, user_id):
+    connection = get_connection()
+
+    cursor = connection.execute("""
+        DELETE FROM antinuke_protected
+        WHERE guild_id = ? AND user_id = ?
+    """, (guild_id, user_id))
+
+    connection.commit()
+    removed = cursor.rowcount > 0
+    connection.close()
+
+    return removed
 
 
 # --------------------------------------------------
@@ -264,6 +313,13 @@ def get_bot_channels(guild_id):
 def get_bot_roles(guild_id):
     return discord_request(
         f"/guilds/{guild_id}/roles",
+        bot_auth=True
+    )
+
+
+def get_member(guild_id, user_id):
+    return discord_request(
+        f"/guilds/{guild_id}/members/{user_id}",
         bot_auth=True
     )
 
@@ -467,8 +523,18 @@ BASE_TEMPLATE = """
             background:#dedee8;color:#111;border:0;
             border-radius:7px;font-weight:bold;cursor:pointer
         }
+        .danger {
+            background:#743b42;color:white
+        }
         .notice { background:#242431;padding:12px;border-radius:7px }
         .flash { color:#e9c78c }
+        .user-row {
+            display:flex;justify-content:space-between;
+            align-items:center;gap:12px;flex-wrap:wrap;
+            border-bottom:1px solid #30303b;padding:12px 0
+        }
+        .user-row form { margin:0 }
+        .user-row button { margin:0 }
         footer { text-align:center;color:#666;padding:30px }
     </style>
 </head>
@@ -491,6 +557,7 @@ BASE_TEMPLATE = """
         <a href="{{ url_for('antinuke_page', guild_id=guild_id) }}">Anti-Nuke</a>
         <a href="{{ url_for('security_page', guild_id=guild_id) }}">Security</a>
         <a href="{{ url_for('quarantine_page', guild_id=guild_id) }}">Quarantine</a>
+        <a href="{{ url_for('protected_page', guild_id=guild_id) }}">Protected Users</a>
     </nav>
     {% endif %}
 
@@ -912,11 +979,6 @@ def antinuke_page(guild_id):
 
     body = """
     <h1>Anti-Nuke Settings</h1>
-    <p>
-        Configure how many suspicious administrative actions are detected
-        within a time window before Penitent raises an alert.
-    </p>
-
     <div class="card">
         <form method="POST"
               action="{{ url_for('save_antinuke', guild_id=guild_id) }}">
@@ -944,23 +1006,9 @@ def antinuke_page(guild_id):
 
     <div class="card">
         <h2>Current configuration</h2>
-        <p>Status:
-            <strong class="{{ 'on' if config.enabled else 'off' }}">
-                {{ 'Enabled' if config.enabled else 'Disabled' }}
-            </strong>
-        </p>
+        <p>Status: {{ 'Enabled' if config.enabled else 'Disabled' }}</p>
         <p>Threshold: {{ config.action_threshold }} actions</p>
         <p>Window: {{ config.action_window }} seconds</p>
-    </div>
-
-    <div class="card">
-        <h2>Important security note</h2>
-        <p>
-            The current Anti-Nuke module detects and logs suspicious activity.
-            These dashboard settings do not enable automatic bans or role
-            removal. Keep protected users configured through the bot's
-            protection commands.
-        </p>
     </div>
     """
 
@@ -984,10 +1032,9 @@ def save_antinuke(guild_id):
         window = int(request.form.get("action_window", 10))
 
         if not 2 <= threshold <= 20:
-            raise ValueError("Action threshold must be between 2 and 20.")
-
+            raise ValueError("Threshold must be between 2 and 20.")
         if not 5 <= window <= 120:
-            raise ValueError("Detection window must be between 5 and 120 seconds.")
+            raise ValueError("Window must be between 5 and 120 seconds.")
 
         connection = get_connection()
         connection.execute(
@@ -1013,6 +1060,159 @@ def save_antinuke(guild_id):
         flash(str(error))
 
     return redirect(url_for("antinuke_page", guild_id=guild_id))
+
+
+# --------------------------------------------------
+# PROTECTED USERS
+# --------------------------------------------------
+
+@app.route("/server/<guild_id>/protected")
+@login_required
+def protected_page(guild_id):
+    guild, error = check_server_access(guild_id)
+    if error:
+        return error, 403
+
+    protected_ids = get_protected_users(guild_id)
+    protected_members = []
+
+    for user_id in protected_ids:
+        try:
+            member = get_member(guild_id, user_id)
+            user = member.get("user", {})
+            protected_members.append({
+                "id": user_id,
+                "name": user.get("global_name")
+                        or user.get("username")
+                        or str(user_id)
+            })
+        except Exception:
+            protected_members.append({
+                "id": user_id,
+                "name": "Member unavailable"
+            })
+
+    body = """
+    <h1>Protected Users</h1>
+    <p>
+        Protected users are excluded from Penitent's Anti-Nuke response
+        checks. Only protect trusted server administrators.
+    </p>
+
+    <div class="card">
+        <h2>Add a protected user</h2>
+        <form method="POST"
+              action="{{ url_for('add_protected', guild_id=guild_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+
+            <label>Discord User ID</label>
+            <input type="text" name="user_id"
+                   placeholder="Enter the member's Discord ID"
+                   inputmode="numeric" required>
+
+            <button type="submit">Add Protection</button>
+        </form>
+        <p>
+            The user must currently be a member of this server.
+        </p>
+    </div>
+
+    <div class="card">
+        <h2>Protected members ({{ members|length }})</h2>
+
+        {% for member in members %}
+            <div class="user-row">
+                <div>
+                    <strong>{{ member.name }}</strong>
+                    <p>{{ member.id }}</p>
+                </div>
+
+                <form method="POST"
+                      action="{{ url_for('remove_protected', guild_id=guild_id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+                    <input type="hidden" name="user_id" value="{{ member.id }}">
+                    <button class="danger" type="submit">Remove</button>
+                </form>
+            </div>
+        {% else %}
+            <p>No protected users have been configured.</p>
+        {% endfor %}
+    </div>
+    """
+
+    return render_page(
+        "Protected Users",
+        body,
+        guild_id=guild_id,
+        members=protected_members,
+        csrf=csrf_token()
+    )
+
+
+@app.route("/server/<guild_id>/protected/add", methods=["POST"])
+@login_required
+def add_protected(guild_id):
+    guild, error = check_server_access(guild_id)
+    if error:
+        return error, 403
+
+    try:
+        validate_csrf()
+
+        raw_id = request.form.get("user_id", "").strip()
+
+        if not raw_id.isdigit():
+            raise ValueError("Enter a valid numeric Discord user ID.")
+
+        user_id = int(raw_id)
+
+        if user_id <= 0:
+            raise ValueError("Invalid user ID.")
+
+        # Confirm that the user is actually a member of this server.
+        member = get_member(guild_id, user_id)
+
+        if not member or not member.get("user"):
+            raise ValueError("That user is not a member of this server.")
+
+        if str(user_id) == str(guild.get("owner_id", "")):
+            raise ValueError("The server owner is already protected by Anti-Nuke.")
+
+        add_protected_user(guild_id, user_id)
+        flash("Protected user added.")
+
+    except Exception as error:
+        flash(str(error))
+
+    return redirect(url_for("protected_page", guild_id=guild_id))
+
+
+@app.route("/server/<guild_id>/protected/remove", methods=["POST"])
+@login_required
+def remove_protected(guild_id):
+    guild, error = check_server_access(guild_id)
+    if error:
+        return error, 403
+
+    try:
+        validate_csrf()
+
+        raw_id = request.form.get("user_id", "").strip()
+
+        if not raw_id.isdigit():
+            raise ValueError("Invalid user ID.")
+
+        removed = remove_protected_user(guild_id, int(raw_id))
+
+        if removed:
+            flash("Protected user removed.")
+        else:
+            flash("That user was not in the protection list.")
+
+    except Exception as error:
+        flash(str(error))
+
+    return redirect(url_for("protected_page", guild_id=guild_id))
 
 
 # --------------------------------------------------
@@ -1068,8 +1268,7 @@ def quarantine_page(guild_id):
         <h2>Channel permissions</h2>
         <p>
             This page saves the role selection only. Configure the role's
-            channel permissions in Discord. Penitent does not automatically
-            rewrite channel permissions from this page.
+            channel permissions in Discord.
         </p>
     </div>
     """
@@ -1139,6 +1338,7 @@ def security_page(guild_id):
     antiraid = get_config("antiraid_config", guild_id)
     antinuke = get_config("antinuke_config", guild_id)
     server_config = get_config("guild_config", guild_id)
+    protected_count = len(get_protected_users(guild_id))
 
     body = """
     <h1>Security Overview</h1>
@@ -1150,35 +1350,22 @@ def security_page(guild_id):
             <strong class="{{ 'on' if automod.enabled else 'off' }}">
                 {{ 'Enabled' if automod.enabled else 'Disabled' }}
             </strong>
-            <p>Spam: {{ 'On' if automod.anti_spam else 'Off' }}</p>
-            <p>Links: {{ 'On' if automod.anti_links else 'Off' }}</p>
-            <p>Mentions: {{ 'On' if automod.anti_mentions else 'Off' }}</p>
         </div>
-
         <div class="stat">
             Anti-Raid
             <strong class="{{ 'on' if antiraid.enabled else 'off' }}">
                 {{ 'Enabled' if antiraid.enabled else 'Disabled' }}
             </strong>
-            <p>Threshold: {{ antiraid.join_threshold }}</p>
-            <p>Window: {{ antiraid.join_window }} seconds</p>
         </div>
-
         <div class="stat">
             Anti-Nuke
             <strong class="{{ 'on' if antinuke.enabled else 'off' }}">
                 {{ 'Enabled' if antinuke.enabled else 'Disabled' }}
             </strong>
-            <p>Threshold: {{ antinuke.action_threshold }}</p>
-            <p>Window: {{ antinuke.action_window }} seconds</p>
         </div>
-
         <div class="stat">
-            Quarantine
-            <strong class="{{ 'on' if server_config.quarantine_role else 'off' }}">
-                {{ 'Configured' if server_config.quarantine_role else 'Not configured' }}
-            </strong>
-            <p>Role ID: {{ server_config.quarantine_role or 'None' }}</p>
+            Protected Users
+            <strong>{{ protected_count }}</strong>
         </div>
     </div>
 
@@ -1193,13 +1380,23 @@ def security_page(guild_id):
             Configure Logs
         </a>
     </div>
+
+    <div class="card">
+        <h2>Anti-Nuke Protection</h2>
+        <p>{{ protected_count }} protected user(s).</p>
+        <a class="button"
+           href="{{ url_for('protected_page', guild_id=guild_id) }}">
+            Manage Protected Users
+        </a>
+    </div>
     """
 
     return render_page(
         "Security", body, guild_id=guild_id,
         guild=guild, automod=automod,
         antiraid=antiraid, antinuke=antinuke,
-        server_config=server_config
+        server_config=server_config,
+        protected_count=protected_count
     )
 
 

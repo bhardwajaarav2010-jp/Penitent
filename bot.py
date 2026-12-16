@@ -1,10 +1,12 @@
 
 import os
+import traceback
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from database import db
+import database
+from config import Config
 
 load_dotenv()
 
@@ -18,7 +20,14 @@ intents.message_content = True
 class Penitent(commands.Bot):
 
     async def setup_hook(self):
-        await db.initialize()
+        await database.initialize()
+
+        if os.getenv("DASHBOARD_ENABLED", "false").lower() == "true":
+            try:
+                import dashboard
+                dashboard.start_in_thread()
+            except Exception as error:
+                print(f"[DASHBOARD] Failed to start: {error}")
 
         for filename in os.listdir("./cogs"):
             if filename.endswith(".py") and not filename.startswith("_"):
@@ -33,7 +42,8 @@ class Penitent(commands.Bot):
 bot = Penitent(
     command_prefix=PREFIX,
     intents=intents,
-    case_insensitive=True
+    case_insensitive=True,
+    help_command=None  # cogs/help.py provides the help command
 )
 
 @bot.event
@@ -44,6 +54,17 @@ async def on_ready():
     print(f"PREFIX: {PREFIX}")
     print("--------------------------------")
 
+@bot.event
+async def on_command_error(ctx, error):
+    # Unknown commands and failed permission checks are not bot errors.
+    if isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
+        return
+    if ctx.command and ctx.command.has_error_handler():
+        return
+    print(f"[ERROR] command {ctx.command}:")
+    traceback.print_exception(type(error), error, error.__traceback__)
+
+
 @bot.command()
 async def ping(ctx):
     await ctx.send(f"Pong! `{round(bot.latency * 1000)}ms`")
@@ -53,7 +74,7 @@ async def about(ctx):
     await ctx.send(
         "**PENITENT**\n"
         "Advanced Moderation & Security Bot\n"
-        "Version: 1.0.0"
+        f"Version: {Config.VERSION}"
     )
 
 if not TOKEN:

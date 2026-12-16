@@ -26,14 +26,17 @@ if not app.secret_key:
 CLIENT_ID = os.getenv("DISCORD_CLIENT_ID")
 CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+
 REDIRECT_URI = os.getenv(
     "DISCORD_REDIRECT_URI",
     "http://localhost:5000/callback"
 )
+
 DATABASE_PATH = os.getenv(
     "DATABASE_PATH",
     "database/penitent.db"
 )
+
 PORT = int(os.getenv("PORT", "5000"))
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
@@ -138,6 +141,9 @@ def initialize_database():
         )
     """)
 
+    # The bot's Anti-Nuke cog creates and writes to this table.
+    # This dashboard does not create a replacement schema for it.
+
     connection.commit()
     connection.close()
 
@@ -233,17 +239,54 @@ def remove_protected_user(guild_id, user_id):
     return removed
 
 
+def get_antinuke_events(guild_id, limit=50):
+    """Return recent Anti-Nuke events for one server."""
+    connection = get_connection()
+
+    try:
+        rows = connection.execute("""
+            SELECT
+                id,
+                executor_id,
+                target_id,
+                action,
+                created_at
+            FROM antinuke_events
+            WHERE guild_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+        """, (guild_id, limit)).fetchall()
+
+        return [dict(row) for row in rows]
+
+    except sqlite3.OperationalError as error:
+        # The bot may not have created the table yet.
+        if "no such table" in str(error).lower():
+            return None
+        raise
+
+    finally:
+        connection.close()
+
+
 # --------------------------------------------------
 # DISCORD API
 # --------------------------------------------------
 
-def discord_request(endpoint, token=None, bot_auth=False, method="GET", data=None):
+def discord_request(
+    endpoint,
+    token=None,
+    bot_auth=False,
+    method="GET",
+    data=None
+):
     headers = {}
 
     if bot_auth:
         if not DISCORD_TOKEN:
             raise RuntimeError("DISCORD_TOKEN is missing.")
         headers["Authorization"] = f"Bot {DISCORD_TOKEN}"
+
     elif token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -478,64 +521,131 @@ BASE_TEMPLATE = """
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
         * { box-sizing:border-box }
+
         body {
             margin:0;background:#09090d;color:#eee;
             font-family:Arial,sans-serif
         }
+
         header {
             background:#111117;border-bottom:1px solid #292934;
             padding:18px 5%;display:flex;
             justify-content:space-between;gap:12px
         }
+
         .brand { letter-spacing:4px;font-weight:bold }
+
         a { color:#c4c4d1;text-decoration:none }
+
         main { width:min(1050px,92%);margin:32px auto }
+
         nav { display:flex;flex-wrap:wrap;gap:9px;margin-bottom:22px }
+
         nav a {
             background:#15151e;border:1px solid #30303b;
             padding:10px 12px;border-radius:7px
         }
+
         .card {
             background:#14141c;border:1px solid #2b2b36;
-            padding:20px;border-radius:11px;margin-bottom:16px
+            padding:20px;border-radius:11px;margin-bottom:16px;
+            overflow-x:auto
         }
+
         .grid {
             display:grid;
             grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
             gap:13px
         }
+
         .stat {
             background:#0e0e15;border:1px solid #292934;
             padding:17px;border-radius:9px
         }
-        .stat strong { display:block;font-size:22px;margin-top:9px }
+
+        .stat strong {
+            display:block;font-size:22px;margin-top:9px
+        }
+
         .on { color:#8bd4a0 }
         .off { color:#d78b8b }
+
         p { color:#aaaab8;line-height:1.5 }
+
         label { display:block;margin:15px 0 7px }
+
         input,select {
             width:100%;padding:11px;background:#09090f;
             color:white;border:1px solid #373743;border-radius:7px
         }
+
         input[type=checkbox] { width:auto }
+
         button,.button {
             display:inline-block;margin-top:17px;padding:11px 16px;
             background:#dedee8;color:#111;border:0;
             border-radius:7px;font-weight:bold;cursor:pointer
         }
+
         .danger {
             background:#743b42;color:white
         }
-        .notice { background:#242431;padding:12px;border-radius:7px }
+
+        .notice {
+            background:#242431;padding:12px;border-radius:7px
+        }
+
         .flash { color:#e9c78c }
+
         .user-row {
             display:flex;justify-content:space-between;
             align-items:center;gap:12px;flex-wrap:wrap;
             border-bottom:1px solid #30303b;padding:12px 0
         }
+
         .user-row form { margin:0 }
         .user-row button { margin:0 }
-        footer { text-align:center;color:#666;padding:30px }
+
+        table {
+            width:100%;
+            border-collapse:collapse;
+            min-width:650px;
+            margin-top:12px
+        }
+
+        th,td {
+            text-align:left;
+            padding:13px 10px;
+            border-bottom:1px solid #30303b;
+            font-size:13px
+        }
+
+        th {
+            color:#aaaab8;
+            font-weight:bold;
+            background:#101018
+        }
+
+        td { color:#ddd }
+
+        code {
+            color:#c4c4d1;
+            overflow-wrap:anywhere
+        }
+
+        .event-action {
+            display:inline-block;
+            padding:5px 8px;
+            border:1px solid #454553;
+            border-radius:5px;
+            background:#20202b
+        }
+
+        .muted { color:#858594 }
+
+        footer {
+            text-align:center;color:#666;padding:30px
+        }
     </style>
 </head>
 <body>
@@ -547,6 +657,7 @@ BASE_TEMPLATE = """
         {% endif %}
     </div>
 </header>
+
 <main>
     {% if guild_id %}
     <nav>
@@ -555,6 +666,7 @@ BASE_TEMPLATE = """
         <a href="{{ url_for('automod_page', guild_id=guild_id) }}">AutoMod</a>
         <a href="{{ url_for('antiraid_page', guild_id=guild_id) }}">Anti-Raid</a>
         <a href="{{ url_for('antinuke_page', guild_id=guild_id) }}">Anti-Nuke</a>
+        <a href="{{ url_for('antinuke_history_page', guild_id=guild_id) }}">Nuke History</a>
         <a href="{{ url_for('security_page', guild_id=guild_id) }}">Security</a>
         <a href="{{ url_for('quarantine_page', guild_id=guild_id) }}">Quarantine</a>
         <a href="{{ url_for('protected_page', guild_id=guild_id) }}">Protected Users</a>
@@ -567,6 +679,7 @@ BASE_TEMPLATE = """
 
     {{ body|safe }}
 </main>
+
 <footer>Penitent · Moderation and Security</footer>
 </body>
 </html>
@@ -647,18 +760,21 @@ def server_page(guild_id):
                 {{ 'Enabled' if automod.enabled else 'Disabled' }}
             </strong>
         </div>
+
         <div class="stat">
             Anti-Raid
             <strong class="{{ 'on' if antiraid.enabled else 'off' }}">
                 {{ 'Enabled' if antiraid.enabled else 'Disabled' }}
             </strong>
         </div>
+
         <div class="stat">
             Anti-Nuke
             <strong class="{{ 'on' if antinuke.enabled else 'off' }}">
                 {{ 'Enabled' if antinuke.enabled else 'Disabled' }}
             </strong>
         </div>
+
         <div class="stat">
             Quarantine
             <strong class="{{ 'on' if config.quarantine_role else 'off' }}">
@@ -705,6 +821,7 @@ def logs_page(guild_id):
 
     body = """
     <h1>Logging Settings</h1>
+
     <div class="card">
         <form method="POST" action="{{ url_for('save_logs', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -761,11 +878,13 @@ def save_logs(guild_id):
             "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
             (guild_id,)
         )
+
         connection.execute("""
             UPDATE guild_config
             SET log_channel=?, mod_log_channel=?, security_log_channel=?
             WHERE guild_id=?
         """, (*values, guild_id))
+
         connection.commit()
         connection.close()
 
@@ -792,26 +911,35 @@ def automod_page(guild_id):
 
     body = """
     <h1>AutoMod Settings</h1>
+
     <div class="card">
         <form method="POST"
               action="{{ url_for('save_automod', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
-            <label><input type="checkbox" name="enabled"
-                {% if config.enabled %}checked{% endif %}>
-                Enable AutoMod</label>
+            <label>
+                <input type="checkbox" name="enabled"
+                    {% if config.enabled %}checked{% endif %}>
+                Enable AutoMod
+            </label>
 
-            <label><input type="checkbox" name="anti_spam"
-                {% if config.anti_spam %}checked{% endif %}>
-                Anti-Spam</label>
+            <label>
+                <input type="checkbox" name="anti_spam"
+                    {% if config.anti_spam %}checked{% endif %}>
+                Anti-Spam
+            </label>
 
-            <label><input type="checkbox" name="anti_links"
-                {% if config.anti_links %}checked{% endif %}>
-                Anti-Links</label>
+            <label>
+                <input type="checkbox" name="anti_links"
+                    {% if config.anti_links %}checked{% endif %}>
+                Anti-Links
+            </label>
 
-            <label><input type="checkbox" name="anti_mentions"
-                {% if config.anti_mentions %}checked{% endif %}>
-                Anti-Mentions</label>
+            <label>
+                <input type="checkbox" name="anti_mentions"
+                    {% if config.anti_mentions %}checked{% endif %}>
+                Anti-Mentions
+            </label>
 
             <label>Maximum Mentions</label>
             <input type="number" name="max_mentions" min="1" max="50"
@@ -847,6 +975,7 @@ def save_automod(guild_id):
             "INSERT OR IGNORE INTO automod_config (guild_id) VALUES (?)",
             (guild_id,)
         )
+
         connection.execute("""
             UPDATE automod_config
             SET enabled=?, anti_spam=?, anti_links=?,
@@ -860,6 +989,7 @@ def save_automod(guild_id):
             mentions,
             guild_id
         ))
+
         connection.commit()
         connection.close()
 
@@ -886,14 +1016,17 @@ def antiraid_page(guild_id):
 
     body = """
     <h1>Anti-Raid Settings</h1>
+
     <div class="card">
         <form method="POST"
               action="{{ url_for('save_antiraid', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
-            <label><input type="checkbox" name="enabled"
-                {% if config.enabled %}checked{% endif %}>
-                Enable Anti-Raid</label>
+            <label>
+                <input type="checkbox" name="enabled"
+                    {% if config.enabled %}checked{% endif %}>
+                Enable Anti-Raid
+            </label>
 
             <label>Join Threshold</label>
             <input type="number" name="join_threshold"
@@ -935,6 +1068,7 @@ def save_antiraid(guild_id):
 
         if not 2 <= threshold <= 100:
             raise ValueError("Threshold must be between 2 and 100.")
+
         if not 5 <= window <= 300:
             raise ValueError("Window must be between 5 and 300 seconds.")
 
@@ -943,6 +1077,7 @@ def save_antiraid(guild_id):
             "INSERT OR IGNORE INTO antiraid_config (guild_id) VALUES (?)",
             (guild_id,)
         )
+
         connection.execute("""
             UPDATE antiraid_config
             SET enabled=?, join_threshold=?, join_window=?
@@ -953,6 +1088,7 @@ def save_antiraid(guild_id):
             window,
             guild_id
         ))
+
         connection.commit()
         connection.close()
 
@@ -965,7 +1101,7 @@ def save_antiraid(guild_id):
 
 
 # --------------------------------------------------
-# ANTI-NUKE
+# ANTI-NUKE SETTINGS
 # --------------------------------------------------
 
 @app.route("/server/<guild_id>/antinuke")
@@ -979,6 +1115,7 @@ def antinuke_page(guild_id):
 
     body = """
     <h1>Anti-Nuke Settings</h1>
+
     <div class="card">
         <form method="POST"
               action="{{ url_for('save_antinuke', guild_id=guild_id) }}">
@@ -1009,6 +1146,11 @@ def antinuke_page(guild_id):
         <p>Status: {{ 'Enabled' if config.enabled else 'Disabled' }}</p>
         <p>Threshold: {{ config.action_threshold }} actions</p>
         <p>Window: {{ config.action_window }} seconds</p>
+
+        <a class="button"
+           href="{{ url_for('antinuke_history_page', guild_id=guild_id) }}">
+            View Event History
+        </a>
     </div>
     """
 
@@ -1033,6 +1175,7 @@ def save_antinuke(guild_id):
 
         if not 2 <= threshold <= 20:
             raise ValueError("Threshold must be between 2 and 20.")
+
         if not 5 <= window <= 120:
             raise ValueError("Window must be between 5 and 120 seconds.")
 
@@ -1041,6 +1184,7 @@ def save_antinuke(guild_id):
             "INSERT OR IGNORE INTO antinuke_config (guild_id) VALUES (?)",
             (guild_id,)
         )
+
         connection.execute("""
             UPDATE antinuke_config
             SET enabled=?, action_threshold=?, action_window=?
@@ -1051,6 +1195,7 @@ def save_antinuke(guild_id):
             window,
             guild_id
         ))
+
         connection.commit()
         connection.close()
 
@@ -1060,6 +1205,116 @@ def save_antinuke(guild_id):
         flash(str(error))
 
     return redirect(url_for("antinuke_page", guild_id=guild_id))
+
+
+# --------------------------------------------------
+# ANTI-NUKE EVENT HISTORY
+# --------------------------------------------------
+
+@app.route("/server/<guild_id>/antinuke/history")
+@login_required
+def antinuke_history_page(guild_id):
+    guild, error = check_server_access(guild_id)
+    if error:
+        return error, 403
+
+    try:
+        events = get_antinuke_events(guild_id, limit=50)
+    except Exception as error:
+        return f"Could not load Anti-Nuke history: {error}", 500
+
+    body = """
+    <h1>Anti-Nuke Event History</h1>
+
+    <p>
+        Recent security actions detected by Penitent.
+        This page displays up to 50 recorded events.
+    </p>
+
+    {% if events is none %}
+        <div class="card">
+            <h2>History is not initialized</h2>
+            <p>
+                The antinuke_events table has not been created yet.
+                Make sure the latest Anti-Nuke cog is loaded and restart
+                the bot.
+            </p>
+        </div>
+
+    {% elif not events %}
+        <div class="card">
+            <h2>No recorded events</h2>
+            <p>
+                No Anti-Nuke events have been recorded for this server yet.
+                New matching events will appear here.
+            </p>
+        </div>
+
+    {% else %}
+        <div class="card">
+            <div class="grid">
+                <div class="stat">
+                    Events displayed
+                    <strong>{{ events|length }}</strong>
+                </div>
+
+                <div class="stat">
+                    Monitoring
+                    <strong class="{{ 'on' if enabled else 'off' }}">
+                        {{ 'Enabled' if enabled else 'Disabled' }}
+                    </strong>
+                </div>
+            </div>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>Event ID</th>
+                        <th>Action</th>
+                        <th>Executor</th>
+                        <th>Target</th>
+                        <th>Timestamp</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    {% for event in events %}
+                    <tr>
+                        <td>#{{ event.id }}</td>
+                        <td>
+                            <span class="event-action">
+                                {{ event.action }}
+                            </span>
+                        </td>
+                        <td>
+                            <code>{{ event.executor_id or 'Unknown' }}</code>
+                        </td>
+                        <td>
+                            <code>{{ event.target_id or 'Unknown' }}</code>
+                        </td>
+                        <td>{{ event.created_at or 'Unknown' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% endif %}
+
+    <a class="button"
+       href="{{ url_for('antinuke_page', guild_id=guild_id) }}">
+        Back to Anti-Nuke Settings
+    </a>
+    """
+
+    antinuke_config = get_config("antinuke_config", guild_id)
+
+    return render_page(
+        "Anti-Nuke History",
+        body,
+        guild_id=guild_id,
+        events=events,
+        enabled=antinuke_config.get("enabled", 0)
+    )
 
 
 # --------------------------------------------------
@@ -1080,12 +1335,14 @@ def protected_page(guild_id):
         try:
             member = get_member(guild_id, user_id)
             user = member.get("user", {})
+
             protected_members.append({
                 "id": user_id,
                 "name": user.get("global_name")
                         or user.get("username")
                         or str(user_id)
             })
+
         except Exception:
             protected_members.append({
                 "id": user_id,
@@ -1094,6 +1351,7 @@ def protected_page(guild_id):
 
     body = """
     <h1>Protected Users</h1>
+
     <p>
         Protected users are excluded from Penitent's Anti-Nuke response
         checks. Only protect trusted server administrators.
@@ -1101,6 +1359,7 @@ def protected_page(guild_id):
 
     <div class="card">
         <h2>Add a protected user</h2>
+
         <form method="POST"
               action="{{ url_for('add_protected', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -1112,9 +1371,8 @@ def protected_page(guild_id):
 
             <button type="submit">Add Protection</button>
         </form>
-        <p>
-            The user must currently be a member of this server.
-        </p>
+
+        <p>The user must currently be a member of this server.</p>
     </div>
 
     <div class="card">
@@ -1169,7 +1427,6 @@ def add_protected(guild_id):
         if user_id <= 0:
             raise ValueError("Invalid user ID.")
 
-        # Confirm that the user is actually a member of this server.
         member = get_member(guild_id, user_id)
 
         if not member or not member.get("user"):
@@ -1241,6 +1498,7 @@ def quarantine_page(guild_id):
 
     body = """
     <h1>Quarantine Settings</h1>
+
     <div class="card">
         <form method="POST"
               action="{{ url_for('save_quarantine', guild_id=guild_id) }}">
@@ -1249,6 +1507,7 @@ def quarantine_page(guild_id):
             <label>Quarantine Role</label>
             <select name="quarantine_role">
                 <option value="">No role selected</option>
+
                 {% for role in roles %}
                     <option value="{{ role.id }}"
                     {% if config.quarantine_role
@@ -1294,6 +1553,7 @@ def save_quarantine(guild_id):
 
         if role_id is not None:
             roles = get_bot_roles(guild_id)
+
             valid_ids = {
                 int(role["id"]) for role in roles
                 if role.get("name") != "@everyone"
@@ -1308,10 +1568,12 @@ def save_quarantine(guild_id):
             "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
             (guild_id,)
         )
+
         connection.execute("""
             UPDATE guild_config SET quarantine_role=?
             WHERE guild_id=?
         """, (role_id, guild_id))
+
         connection.commit()
         connection.close()
 
@@ -1351,18 +1613,21 @@ def security_page(guild_id):
                 {{ 'Enabled' if automod.enabled else 'Disabled' }}
             </strong>
         </div>
+
         <div class="stat">
             Anti-Raid
             <strong class="{{ 'on' if antiraid.enabled else 'off' }}">
                 {{ 'Enabled' if antiraid.enabled else 'Disabled' }}
             </strong>
         </div>
+
         <div class="stat">
             Anti-Nuke
             <strong class="{{ 'on' if antinuke.enabled else 'off' }}">
                 {{ 'Enabled' if antinuke.enabled else 'Disabled' }}
             </strong>
         </div>
+
         <div class="stat">
             Protected Users
             <strong>{{ protected_count }}</strong>
@@ -1375,6 +1640,7 @@ def security_page(guild_id):
             {{ server_config.security_log_channel or
                'No security log channel configured' }}
         </p>
+
         <a class="button"
            href="{{ url_for('logs_page', guild_id=guild_id) }}">
             Configure Logs
@@ -1384,9 +1650,15 @@ def security_page(guild_id):
     <div class="card">
         <h2>Anti-Nuke Protection</h2>
         <p>{{ protected_count }} protected user(s).</p>
+
         <a class="button"
            href="{{ url_for('protected_page', guild_id=guild_id) }}">
             Manage Protected Users
+        </a>
+
+        <a class="button"
+           href="{{ url_for('antinuke_history_page', guild_id=guild_id) }}">
+            View Anti-Nuke History
         </a>
     </div>
     """

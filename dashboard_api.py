@@ -1,5 +1,4 @@
 
-import os
 import aiosqlite
 import aiohttp
 import discord

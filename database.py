@@ -14,6 +14,7 @@ async def get_db():
 
 async def initialize():
     async with await get_db() as db:
+        await db.execute("PRAGMA journal_mode = WAL")
         await db.executescript("""
         CREATE TABLE IF NOT EXISTS guild_config (
             guild_id INTEGER PRIMARY KEY,

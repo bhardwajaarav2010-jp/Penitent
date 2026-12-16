@@ -5,11 +5,11 @@ import sqlite3
 import requests
 
 from functools import wraps
-from flask import (
-    Flask, request, redirect, url_for, session,
-    render_template_string, flash
-)
 from dotenv import load_dotenv
+from flask import (
+    Flask, request, redirect, url_for,
+    session, render_template_string, flash
+)
 
 load_dotenv()
 
@@ -21,7 +21,7 @@ app = Flask(__name__)
 
 app.secret_key = os.getenv("DASHBOARD_SECRET")
 if not app.secret_key:
-    raise RuntimeError("DASHBOARD_SECRET is missing from environment variables.")
+    raise RuntimeError("DASHBOARD_SECRET is missing.")
 
 CLIENT_ID = os.getenv("DISCORD_CLIENT_ID")
 CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET")
@@ -34,9 +34,11 @@ DATABASE_PATH = os.getenv(
     "DATABASE_PATH",
     "database/penitent.db"
 )
-BOT_INVITE_URL = os.getenv("BOT_INVITE_URL", "#")
 PORT = int(os.getenv("PORT", "5000"))
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+
+DISCORD_API = "https://discord.com/api/v10"
+user_tokens = {}
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -44,12 +46,6 @@ app.config.update(
     SESSION_COOKIE_SECURE=COOKIE_SECURE,
     MAX_CONTENT_LENGTH=2 * 1024 * 1024
 )
-
-DISCORD_API = "https://discord.com/api/v10"
-
-# OAuth tokens are held in memory.
-# Users will need to log in again after a dashboard restart.
-user_tokens = {}
 
 
 # --------------------------------------------------
@@ -67,20 +63,20 @@ def get_connection():
 
 
 def ensure_column(connection, table, column, definition):
-    existing = [
+    columns = [
         row["name"]
         for row in connection.execute(
             f"PRAGMA table_info({table})"
         ).fetchall()
     ]
 
-    if column not in existing:
+    if column not in columns:
         connection.execute(
             f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
         )
 
 
-def initialize_dashboard_database():
+def initialize_database():
     connection = get_connection()
 
     connection.execute("""
@@ -95,11 +91,14 @@ def initialize_dashboard_database():
         )
     """)
 
-    ensure_column(connection, "guild_config", "log_channel", "INTEGER")
-    ensure_column(connection, "guild_config", "mod_log_channel", "INTEGER")
-    ensure_column(connection, "guild_config", "security_log_channel", "INTEGER")
-    ensure_column(connection, "guild_config", "quarantine_role", "INTEGER")
-    ensure_column(connection, "guild_config", "prefix", "TEXT DEFAULT '?'")
+    for column, definition in [
+        ("log_channel", "INTEGER"),
+        ("mod_log_channel", "INTEGER"),
+        ("security_log_channel", "INTEGER"),
+        ("quarantine_role", "INTEGER"),
+        ("prefix", "TEXT DEFAULT '?'")
+    ]:
+        ensure_column(connection, "guild_config", column, definition)
 
     connection.execute("""
         CREATE TABLE IF NOT EXISTS automod_config (
@@ -135,7 +134,54 @@ def initialize_dashboard_database():
     connection.close()
 
 
-initialize_dashboard_database()
+initialize_database()
+
+
+def ensure_guild_rows(guild_id):
+    connection = get_connection()
+
+    connection.execute(
+        "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
+        (guild_id,)
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO automod_config (guild_id) VALUES (?)",
+        (guild_id,)
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO antiraid_config (guild_id) VALUES (?)",
+        (guild_id,)
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO antinuke_config (guild_id) VALUES (?)",
+        (guild_id,)
+    )
+
+    connection.commit()
+    connection.close()
+
+
+def get_config(table, guild_id):
+    allowed = {
+        "guild_config",
+        "automod_config",
+        "antiraid_config",
+        "antinuke_config"
+    }
+
+    if table not in allowed:
+        raise ValueError("Invalid configuration table.")
+
+    ensure_guild_rows(guild_id)
+    connection = get_connection()
+
+    row = connection.execute(
+        f"SELECT * FROM {table} WHERE guild_id = ?",
+        (guild_id,)
+    ).fetchone()
+
+    connection.close()
+    return dict(row) if row else {}
 
 
 # --------------------------------------------------
@@ -152,8 +198,6 @@ def discord_request(endpoint, token=None, bot_auth=False, method="GET", data=Non
     elif token:
         headers["Authorization"] = f"Bearer {token}"
 
-    headers["Content-Type"] = "application/json"
-
     response = requests.request(
         method,
         f"{DISCORD_API}{endpoint}",
@@ -167,16 +211,15 @@ def discord_request(endpoint, token=None, bot_auth=False, method="GET", data=Non
 
     if not response.ok:
         raise RuntimeError(
-            f"Discord API returned {response.status_code}: "
-            f"{response.text[:300]}"
+            f"Discord API error {response.status_code}: "
+            f"{response.text[:250]}"
         )
 
     return response.json()
 
 
 def get_user_guilds():
-    user_id = session.get("user_id")
-    token = user_tokens.get(user_id)
+    token = user_tokens.get(session.get("user_id"))
 
     if not token:
         return []
@@ -185,30 +228,30 @@ def get_user_guilds():
 
 
 def get_manageable_guild(guild_id):
-    guilds = get_user_guilds()
-
-    for guild in guilds:
+    for guild in get_user_guilds():
         if str(guild["id"]) != str(guild_id):
             continue
 
         permissions = int(guild.get("permissions", 0))
 
-        # Administrator = 0x8
-        # Manage Guild = 0x20
         if permissions & 0x8 or permissions & 0x20:
             return guild
 
     return None
 
 
-def get_bot_guild(guild_id):
+def check_server_access(guild_id):
+    guild = get_manageable_guild(guild_id)
+
+    if not guild:
+        return None, "You do not have permission to manage this server."
+
     try:
-        return discord_request(
-            f"/guilds/{guild_id}",
-            bot_auth=True
-        )
+        discord_request(f"/guilds/{guild_id}", bot_auth=True)
     except Exception:
-        return None
+        return None, "Penitent is not in this server or cannot access it."
+
+    return guild, None
 
 
 def get_bot_channels(guild_id):
@@ -249,7 +292,7 @@ def validate_csrf():
     expected = session.get("csrf_token", "")
 
     if not expected or not secrets.compare_digest(submitted, expected):
-        raise ValueError("Invalid form token. Refresh the page and try again.")
+        raise ValueError("Invalid form token. Refresh and try again.")
 
 
 @app.route("/")
@@ -258,46 +301,31 @@ def index():
         return redirect(url_for("dashboard"))
 
     return render_template_string("""
-    <!DOCTYPE html>
     <html>
     <head>
         <title>Penitent</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>
             body {
-                margin: 0;
-                min-height: 100vh;
-                display: grid;
-                place-items: center;
-                background: #09090d;
-                color: #eeeeF2;
-                font-family: Arial, sans-serif;
+                background:#09090d;color:#eee;
+                font-family:Arial;display:grid;
+                place-items:center;min-height:100vh;margin:0
             }
             .card {
-                width: min(420px, 85%);
-                padding: 40px;
-                background: #13131a;
-                border: 1px solid #292934;
-                border-radius: 16px;
-                text-align: center;
+                background:#14141c;border:1px solid #292934;
+                padding:40px;border-radius:14px;
+                text-align:center;width:min(400px,80%)
             }
-            h1 { letter-spacing: 5px; }
-            p { color: #9999a8; line-height: 1.6; }
             a {
-                display: inline-block;
-                margin-top: 20px;
-                padding: 13px 22px;
-                background: #dedee8;
-                color: #111116;
-                border-radius: 8px;
-                text-decoration: none;
-                font-weight: bold;
+                display:inline-block;background:#ddd;color:#111;
+                padding:12px 20px;border-radius:7px;
+                text-decoration:none;font-weight:bold
             }
         </style>
     </head>
     <body>
         <div class="card">
-            <h1>PENITENT</h1>
+            <h1>P E N I T E N T</h1>
             <p>Moderation and security dashboard.</p>
             <a href="{{ url_for('login') }}">Login with Discord</a>
         </div>
@@ -309,12 +337,12 @@ def index():
 @app.route("/login")
 def login():
     if not CLIENT_ID or not CLIENT_SECRET:
-        return "Discord OAuth credentials are not configured.", 500
+        return "Discord OAuth credentials are missing.", 500
 
     state = secrets.token_urlsafe(32)
     session["oauth_state"] = state
 
-    url = (
+    return redirect(
         "https://discord.com/oauth2/authorize"
         f"?client_id={CLIENT_ID}"
         "&response_type=code"
@@ -323,29 +351,23 @@ def login():
         f"&state={state}"
     )
 
-    return redirect(url)
-
 
 @app.route("/callback")
 def callback():
-    error = request.args.get("error")
-    if error:
-        return f"Discord login failed: {error}", 400
+    if request.args.get("error"):
+        return "Discord login was cancelled.", 400
 
     code = request.args.get("code")
     state = request.args.get("state")
+    expected = session.get("oauth_state")
 
-    if not code or not state:
+    if not code or not state or not expected:
         return "Missing OAuth information.", 400
 
-    expected_state = session.get("oauth_state")
-
-    if not expected_state or not secrets.compare_digest(
-        state, expected_state
-    ):
+    if not secrets.compare_digest(state, expected):
         return "Invalid OAuth state.", 400
 
-    token_response = requests.post(
+    response = requests.post(
         f"{DISCORD_API}/oauth2/token",
         data={
             "client_id": CLIENT_ID,
@@ -354,14 +376,16 @@ def callback():
             "code": code,
             "redirect_uri": REDIRECT_URI
         },
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
         timeout=15
     )
 
-    if not token_response.ok:
-        return "Could not complete Discord login.", 400
+    if not response.ok:
+        return "Discord authentication failed.", 400
 
-    token_data = token_response.json()
+    token_data = response.json()
     access_token = token_data.get("access_token")
 
     user = discord_request("/users/@me", token=access_token)
@@ -369,8 +393,6 @@ def callback():
     session.clear()
     session["user_id"] = str(user["id"])
     session["username"] = user["username"]
-    session["avatar"] = user.get("avatar")
-
     user_tokens[str(user["id"])] = access_token
 
     csrf_token()
@@ -389,87 +411,7 @@ def logout():
 
 
 # --------------------------------------------------
-# DATABASE CONFIG HELPERS
-# --------------------------------------------------
-
-def ensure_guild_rows(guild_id):
-    connection = get_connection()
-
-    connection.execute(
-        "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
-        (guild_id,)
-    )
-    connection.execute(
-        "INSERT OR IGNORE INTO automod_config (guild_id) VALUES (?)",
-        (guild_id,)
-    )
-    connection.execute(
-        "INSERT OR IGNORE INTO antiraid_config (guild_id) VALUES (?)",
-        (guild_id,)
-    )
-    connection.execute(
-        "INSERT OR IGNORE INTO antinuke_config (guild_id) VALUES (?)",
-        (guild_id,)
-    )
-
-    connection.commit()
-    connection.close()
-
-
-def get_server_config(guild_id):
-    ensure_guild_rows(guild_id)
-    connection = get_connection()
-
-    row = connection.execute(
-        "SELECT * FROM guild_config WHERE guild_id = ?",
-        (guild_id,)
-    ).fetchone()
-
-    connection.close()
-    return dict(row) if row else {}
-
-
-def get_automod_config(guild_id):
-    ensure_guild_rows(guild_id)
-    connection = get_connection()
-
-    row = connection.execute(
-        "SELECT * FROM automod_config WHERE guild_id = ?",
-        (guild_id,)
-    ).fetchone()
-
-    connection.close()
-    return dict(row) if row else {}
-
-
-def get_antiraid_config(guild_id):
-    ensure_guild_rows(guild_id)
-    connection = get_connection()
-
-    row = connection.execute(
-        "SELECT * FROM antiraid_config WHERE guild_id = ?",
-        (guild_id,)
-    ).fetchone()
-
-    connection.close()
-    return dict(row) if row else {}
-
-
-def get_antinuke_config(guild_id):
-    ensure_guild_rows(guild_id)
-    connection = get_connection()
-
-    row = connection.execute(
-        "SELECT * FROM antinuke_config WHERE guild_id = ?",
-        (guild_id,)
-    ).fetchone()
-
-    connection.close()
-    return dict(row) if row else {}
-
-
-# --------------------------------------------------
-# DASHBOARD LAYOUT
+# PAGE LAYOUT
 # --------------------------------------------------
 
 BASE_TEMPLATE = """
@@ -479,119 +421,55 @@ BASE_TEMPLATE = """
     <title>{{ title }} | Penitent</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
-        * { box-sizing: border-box; }
+        * { box-sizing:border-box }
         body {
-            margin: 0;
-            background: #09090d;
-            color: #ededf2;
-            font-family: Arial, sans-serif;
+            margin:0;background:#09090d;color:#eee;
+            font-family:Arial,sans-serif
         }
         header {
-            padding: 18px 5%;
-            background: #111117;
-            border-bottom: 1px solid #282832;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 15px;
+            background:#111117;border-bottom:1px solid #292934;
+            padding:18px 5%;display:flex;
+            justify-content:space-between;gap:12px
         }
-        .brand {
-            font-size: 19px;
-            font-weight: bold;
-            letter-spacing: 4px;
-        }
-        header a, nav a {
-            color: #b9b9c8;
-            text-decoration: none;
-        }
-        main {
-            width: min(1050px, 92%);
-            margin: 35px auto;
-        }
-        nav {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            margin-bottom: 25px;
-        }
+        .brand { letter-spacing:4px;font-weight:bold }
+        a { color:#c4c4d1;text-decoration:none }
+        main { width:min(1050px,92%);margin:32px auto }
+        nav { display:flex;flex-wrap:wrap;gap:9px;margin-bottom:22px }
         nav a {
-            padding: 10px 13px;
-            border: 1px solid #292934;
-            border-radius: 8px;
-            background: #14141c;
+            background:#15151e;border:1px solid #30303b;
+            padding:10px 12px;border-radius:7px
         }
-        nav a:hover { background: #22222e; }
         .card {
-            background: #13131b;
-            border: 1px solid #292934;
-            border-radius: 12px;
-            padding: 22px;
-            margin-bottom: 18px;
-        }
-        h1 { font-size: 26px; }
-        h2 { font-size: 18px; margin-top: 0; }
-        p, .muted { color: #a3a3b2; line-height: 1.5; }
-        label {
-            display: block;
-            margin: 16px 0 7px;
-            color: #c9c9d4;
-        }
-        input, select {
-            width: 100%;
-            padding: 12px;
-            background: #09090f;
-            border: 1px solid #343440;
-            color: white;
-            border-radius: 7px;
-        }
-        input[type=checkbox] { width: auto; }
-        button, .button {
-            display: inline-block;
-            margin-top: 17px;
-            padding: 11px 17px;
-            border: 0;
-            border-radius: 7px;
-            background: #dedee8;
-            color: #111116;
-            font-weight: bold;
-            cursor: pointer;
-            text-decoration: none;
+            background:#14141c;border:1px solid #2b2b36;
+            padding:20px;border-radius:11px;margin-bottom:16px
         }
         .grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-            gap: 14px;
+            display:grid;
+            grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
+            gap:13px
         }
         .stat {
-            background: #0e0e14;
-            border: 1px solid #292934;
-            border-radius: 9px;
-            padding: 17px;
+            background:#0e0e15;border:1px solid #292934;
+            padding:17px;border-radius:9px
         }
-        .stat strong {
-            display: block;
-            font-size: 23px;
-            margin-top: 8px;
+        .stat strong { display:block;font-size:22px;margin-top:9px }
+        .on { color:#8bd4a0 }
+        .off { color:#d78b8b }
+        p { color:#aaaab8;line-height:1.5 }
+        label { display:block;margin:15px 0 7px }
+        input,select {
+            width:100%;padding:11px;background:#09090f;
+            color:white;border:1px solid #373743;border-radius:7px
         }
-        .status-on { color: #8dd7a2; }
-        .status-off { color: #d58b8b; }
-        .notice {
-            padding: 12px;
-            border-radius: 7px;
-            background: #20202b;
-            margin-bottom: 12px;
+        input[type=checkbox] { width:auto }
+        button,.button {
+            display:inline-block;margin-top:17px;padding:11px 16px;
+            background:#dedee8;color:#111;border:0;
+            border-radius:7px;font-weight:bold;cursor:pointer
         }
-        .flash { color: #e8c58b; }
-        footer {
-            text-align: center;
-            color: #686878;
-            padding: 30px;
-        }
-        @media(max-width: 600px) {
-            header { align-items: flex-start; }
-            main { margin-top: 22px; }
-            .card { padding: 17px; }
-        }
+        .notice { background:#242431;padding:12px;border-radius:7px }
+        .flash { color:#e9c78c }
+        footer { text-align:center;color:#666;padding:30px }
     </style>
 </head>
 <body>
@@ -610,6 +488,7 @@ BASE_TEMPLATE = """
         <a href="{{ url_for('logs_page', guild_id=guild_id) }}">Logging</a>
         <a href="{{ url_for('automod_page', guild_id=guild_id) }}">AutoMod</a>
         <a href="{{ url_for('antiraid_page', guild_id=guild_id) }}">Anti-Raid</a>
+        <a href="{{ url_for('antinuke_page', guild_id=guild_id) }}">Anti-Nuke</a>
         <a href="{{ url_for('security_page', guild_id=guild_id) }}">Security</a>
         <a href="{{ url_for('quarantine_page', guild_id=guild_id) }}">Quarantine</a>
     </nav>
@@ -630,6 +509,7 @@ BASE_TEMPLATE = """
 def render_page(title, body, **context):
     context["title"] = title
     context["username"] = session.get("username")
+
     return render_template_string(
         BASE_TEMPLATE,
         body=render_template_string(body, **context),
@@ -637,22 +517,8 @@ def render_page(title, body, **context):
     )
 
 
-def check_server_access(guild_id):
-    guild = get_manageable_guild(guild_id)
-
-    if not guild:
-        return None, "You do not have permission to manage this server."
-
-    bot_guild = get_bot_guild(guild_id)
-
-    if not bot_guild:
-        return None, "Penitent is not in this server."
-
-    return guild, None
-
-
 # --------------------------------------------------
-# SERVER LIST
+# SERVER LIST AND OVERVIEW
 # --------------------------------------------------
 
 @app.route("/dashboard")
@@ -661,19 +527,18 @@ def dashboard():
     try:
         guilds = get_user_guilds()
     except Exception as error:
-        return f"Could not load your Discord servers: {error}", 500
+        return f"Could not retrieve servers: {error}", 500
 
     manageable = []
 
     for guild in guilds:
         permissions = int(guild.get("permissions", 0))
-
         if permissions & 0x8 or permissions & 0x20:
             manageable.append(guild)
 
     body = """
     <h1>Your Servers</h1>
-    <p>Select a server to manage its Penitent configuration.</p>
+    <p>Select a server to configure Penitent.</p>
 
     {% for guild in guilds %}
         <div class="card">
@@ -681,35 +546,28 @@ def dashboard():
             <p>Server ID: {{ guild.id }}</p>
             <a class="button"
                href="{{ url_for('server_page', guild_id=guild.id) }}">
-               Manage Server
+                Manage Server
             </a>
         </div>
     {% else %}
-        <div class="card">
-            <p>No manageable servers were found.</p>
-        </div>
+        <div class="card">No manageable servers found.</div>
     {% endfor %}
     """
 
     return render_page("Servers", body, guilds=manageable)
 
 
-# --------------------------------------------------
-# SERVER OVERVIEW
-# --------------------------------------------------
-
 @app.route("/server/<guild_id>")
 @login_required
 def server_page(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
-    automod = get_automod_config(guild_id)
-    antiraid = get_antiraid_config(guild_id)
-    antinuke = get_antinuke_config(guild_id)
-    config = get_server_config(guild_id)
+    config = get_config("guild_config", guild_id)
+    automod = get_config("automod_config", guild_id)
+    antiraid = get_config("antiraid_config", guild_id)
+    antinuke = get_config("antinuke_config", guild_id)
 
     body = """
     <h1>{{ guild.name }}</h1>
@@ -718,72 +576,65 @@ def server_page(guild_id):
     <div class="grid">
         <div class="stat">
             AutoMod
-            <strong class="{{ 'status-on' if automod.enabled else 'status-off' }}">
+            <strong class="{{ 'on' if automod.enabled else 'off' }}">
                 {{ 'Enabled' if automod.enabled else 'Disabled' }}
             </strong>
         </div>
         <div class="stat">
             Anti-Raid
-            <strong class="{{ 'status-on' if antiraid.enabled else 'status-off' }}">
+            <strong class="{{ 'on' if antiraid.enabled else 'off' }}">
                 {{ 'Enabled' if antiraid.enabled else 'Disabled' }}
             </strong>
         </div>
         <div class="stat">
             Anti-Nuke
-            <strong class="{{ 'status-on' if antinuke.enabled else 'status-off' }}">
+            <strong class="{{ 'on' if antinuke.enabled else 'off' }}">
                 {{ 'Enabled' if antinuke.enabled else 'Disabled' }}
             </strong>
         </div>
         <div class="stat">
-            Quarantine Role
-            <strong>{{ 'Configured' if config.quarantine_role else 'Not configured' }}</strong>
+            Quarantine
+            <strong class="{{ 'on' if config.quarantine_role else 'off' }}">
+                {{ 'Configured' if config.quarantine_role else 'Not configured' }}
+            </strong>
         </div>
     </div>
 
     <div class="card">
-        <h2>Server configuration</h2>
-        <p>General logs: {{ config.log_channel or 'Not configured' }}</p>
-        <p>Moderation logs: {{ config.mod_log_channel or 'Not configured' }}</p>
-        <p>Security logs: {{ config.security_log_channel or 'Not configured' }}</p>
-        <p>Quarantine role ID: {{ config.quarantine_role or 'Not configured' }}</p>
+        <h2>Log destinations</h2>
+        <p>General: {{ config.log_channel or 'Not configured' }}</p>
+        <p>Moderation: {{ config.mod_log_channel or 'Not configured' }}</p>
+        <p>Security: {{ config.security_log_channel or 'Not configured' }}</p>
     </div>
     """
 
     return render_page(
-        "Server Overview",
-        body,
-        guild_id=guild_id,
-        guild=guild,
-        automod=automod,
-        antiraid=antiraid,
-        antinuke=antinuke,
-        config=config
+        "Overview", body, guild_id=guild_id, guild=guild,
+        config=config, automod=automod,
+        antiraid=antiraid, antinuke=antinuke
     )
 
 
 # --------------------------------------------------
-# LOGGING SETTINGS
+# LOGGING
 # --------------------------------------------------
 
 @app.route("/server/<guild_id>/logs")
 @login_required
 def logs_page(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
     try:
-        channels = get_bot_channels(guild_id)
-    except Exception as exception:
-        return f"Could not retrieve channels: {exception}", 500
+        channels = [
+            channel for channel in get_bot_channels(guild_id)
+            if channel.get("type") == 0
+        ]
+    except Exception as error:
+        return f"Could not load channels: {error}", 500
 
-    channels = [
-        channel for channel in channels
-        if channel.get("type") == 0
-    ]
-
-    config = get_server_config(guild_id)
+    config = get_config("guild_config", guild_id)
 
     body = """
     <h1>Logging Settings</h1>
@@ -792,36 +643,32 @@ def logs_page(guild_id):
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
             {% for key, label in [
-                ('log_channel', 'General Log Channel'),
-                ('mod_log_channel', 'Moderation Log Channel'),
-                ('security_log_channel', 'Security Log Channel')
+                ('log_channel', 'General Logs'),
+                ('mod_log_channel', 'Moderation Logs'),
+                ('security_log_channel', 'Security Logs')
             ] %}
                 <label>{{ label }}</label>
                 <select name="{{ key }}">
                     <option value="">Disabled</option>
                     {% for channel in channels %}
                         <option value="{{ channel.id }}"
-                            {% if config[key] and config[key]|string == channel.id|string %}
+                        {% if config[key] and config[key]|string == channel.id|string %}
                             selected
-                            {% endif %}>
+                        {% endif %}>
                             #{{ channel.name }}
                         </option>
                     {% endfor %}
                 </select>
             {% endfor %}
 
-            <button type="submit">Save Logging Settings</button>
+            <button type="submit">Save Settings</button>
         </form>
     </div>
     """
 
     return render_page(
-        "Logging",
-        body,
-        guild_id=guild_id,
-        channels=channels,
-        config=config,
-        csrf=csrf_token()
+        "Logging", body, guild_id=guild_id,
+        channels=channels, config=config, csrf=csrf_token()
     )
 
 
@@ -829,37 +676,29 @@ def logs_page(guild_id):
 @login_required
 def save_logs(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
     try:
         validate_csrf()
 
-        values = {}
-        for key in ("log_channel", "mod_log_channel", "security_log_channel"):
+        keys = ("log_channel", "mod_log_channel", "security_log_channel")
+        values = []
+
+        for key in keys:
             raw = request.form.get(key, "").strip()
-            values[key] = int(raw) if raw else None
+            values.append(int(raw) if raw else None)
 
         connection = get_connection()
-        connection.execute("""
-            INSERT OR IGNORE INTO guild_config (guild_id)
-            VALUES (?)
-        """, (guild_id,))
-
+        connection.execute(
+            "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
+            (guild_id,)
+        )
         connection.execute("""
             UPDATE guild_config
-            SET log_channel = ?,
-                mod_log_channel = ?,
-                security_log_channel = ?
-            WHERE guild_id = ?
-        """, (
-            values["log_channel"],
-            values["mod_log_channel"],
-            values["security_log_channel"],
-            guild_id
-        ))
-
+            SET log_channel=?, mod_log_channel=?, security_log_channel=?
+            WHERE guild_id=?
+        """, (*values, guild_id))
         connection.commit()
         connection.close()
 
@@ -872,18 +711,17 @@ def save_logs(guild_id):
 
 
 # --------------------------------------------------
-# AUTOMOD SETTINGS
+# AUTOMOD
 # --------------------------------------------------
 
 @app.route("/server/<guild_id>/automod")
 @login_required
 def automod_page(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
-    config = get_automod_config(guild_id)
+    config = get_config("automod_config", guild_id)
 
     body = """
     <h1>AutoMod Settings</h1>
@@ -892,45 +730,34 @@ def automod_page(guild_id):
               action="{{ url_for('save_automod', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
-            <label>
-                <input type="checkbox" name="enabled"
-                    {% if config.enabled %}checked{% endif %}>
-                Enable AutoMod
-            </label>
+            <label><input type="checkbox" name="enabled"
+                {% if config.enabled %}checked{% endif %}>
+                Enable AutoMod</label>
 
-            <label>
-                <input type="checkbox" name="anti_spam"
-                    {% if config.anti_spam %}checked{% endif %}>
-                Anti-Spam
-            </label>
+            <label><input type="checkbox" name="anti_spam"
+                {% if config.anti_spam %}checked{% endif %}>
+                Anti-Spam</label>
 
-            <label>
-                <input type="checkbox" name="anti_links"
-                    {% if config.anti_links %}checked{% endif %}>
-                Anti-Links
-            </label>
+            <label><input type="checkbox" name="anti_links"
+                {% if config.anti_links %}checked{% endif %}>
+                Anti-Links</label>
 
-            <label>
-                <input type="checkbox" name="anti_mentions"
-                    {% if config.anti_mentions %}checked{% endif %}>
-                Anti-Mention
-            </label>
+            <label><input type="checkbox" name="anti_mentions"
+                {% if config.anti_mentions %}checked{% endif %}>
+                Anti-Mentions</label>
 
             <label>Maximum Mentions</label>
-            <input type="number" name="max_mentions"
-                   min="1" max="50" value="{{ config.max_mentions }}">
+            <input type="number" name="max_mentions" min="1" max="50"
+                   value="{{ config.max_mentions }}">
 
-            <button type="submit">Save AutoMod Settings</button>
+            <button type="submit">Save AutoMod</button>
         </form>
     </div>
     """
 
     return render_page(
-        "AutoMod",
-        body,
-        guild_id=guild_id,
-        config=config,
-        csrf=csrf_token()
+        "AutoMod", body, guild_id=guild_id,
+        config=config, csrf=csrf_token()
     )
 
 
@@ -938,43 +765,34 @@ def automod_page(guild_id):
 @login_required
 def save_automod(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
     try:
         validate_csrf()
 
-        max_mentions = int(request.form.get("max_mentions", 5))
-
-        if not 1 <= max_mentions <= 50:
+        mentions = int(request.form.get("max_mentions", 5))
+        if not 1 <= mentions <= 50:
             raise ValueError("Maximum mentions must be between 1 and 50.")
 
-        values = (
+        connection = get_connection()
+        connection.execute(
+            "INSERT OR IGNORE INTO automod_config (guild_id) VALUES (?)",
+            (guild_id,)
+        )
+        connection.execute("""
+            UPDATE automod_config
+            SET enabled=?, anti_spam=?, anti_links=?,
+                anti_mentions=?, max_mentions=?
+            WHERE guild_id=?
+        """, (
             int("enabled" in request.form),
             int("anti_spam" in request.form),
             int("anti_links" in request.form),
             int("anti_mentions" in request.form),
-            max_mentions,
+            mentions,
             guild_id
-        )
-
-        connection = get_connection()
-        connection.execute("""
-            INSERT OR IGNORE INTO automod_config (guild_id)
-            VALUES (?)
-        """, (guild_id,))
-
-        connection.execute("""
-            UPDATE automod_config
-            SET enabled = ?,
-                anti_spam = ?,
-                anti_links = ?,
-                anti_mentions = ?,
-                max_mentions = ?
-            WHERE guild_id = ?
-        """, values)
-
+        ))
         connection.commit()
         connection.close()
 
@@ -987,18 +805,17 @@ def save_automod(guild_id):
 
 
 # --------------------------------------------------
-# ANTI-RAID SETTINGS
+# ANTI-RAID
 # --------------------------------------------------
 
 @app.route("/server/<guild_id>/antiraid")
 @login_required
 def antiraid_page(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
-    config = get_antiraid_config(guild_id)
+    config = get_config("antiraid_config", guild_id)
 
     body = """
     <h1>Anti-Raid Settings</h1>
@@ -1007,11 +824,9 @@ def antiraid_page(guild_id):
               action="{{ url_for('save_antiraid', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
-            <label>
-                <input type="checkbox" name="enabled"
-                    {% if config.enabled %}checked{% endif %}>
-                Enable Anti-Raid
-            </label>
+            <label><input type="checkbox" name="enabled"
+                {% if config.enabled %}checked{% endif %}>
+                Enable Anti-Raid</label>
 
             <label>Join Threshold</label>
             <input type="number" name="join_threshold"
@@ -1021,29 +836,20 @@ def antiraid_page(guild_id):
             <input type="number" name="join_window"
                    min="5" max="300" value="{{ config.join_window }}">
 
-            <button type="submit">Save Anti-Raid Settings</button>
+            <button type="submit">Save Anti-Raid</button>
         </form>
     </div>
 
     <div class="card">
         <h2>Lockdown status</h2>
-        <p>
-            {{ 'Lockdown is marked active' if config.lockdown_active
-               else 'No active lockdown is recorded' }}
-        </p>
-        <p class="muted">
-            This page does not change channel permissions or activate lockdown.
-            Use the bot's lockdown commands for that operation.
-        </p>
+        <p>{{ 'Marked active' if config.lockdown_active else 'Inactive' }}</p>
+        <p>Use the bot's lockdown commands to change channel permissions.</p>
     </div>
     """
 
     return render_page(
-        "Anti-Raid",
-        body,
-        guild_id=guild_id,
-        config=config,
-        csrf=csrf_token()
+        "Anti-Raid", body, guild_id=guild_id,
+        config=config, csrf=csrf_token()
     )
 
 
@@ -1051,7 +857,6 @@ def antiraid_page(guild_id):
 @login_required
 def save_antiraid(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
@@ -1062,30 +867,25 @@ def save_antiraid(guild_id):
         window = int(request.form.get("join_window", 10))
 
         if not 2 <= threshold <= 100:
-            raise ValueError("Join threshold must be between 2 and 100.")
-
+            raise ValueError("Threshold must be between 2 and 100.")
         if not 5 <= window <= 300:
-            raise ValueError("Join window must be between 5 and 300 seconds.")
+            raise ValueError("Window must be between 5 and 300 seconds.")
 
         connection = get_connection()
-        connection.execute("""
-            INSERT OR IGNORE INTO antiraid_config (guild_id)
-            VALUES (?)
-        """, (guild_id,))
-
+        connection.execute(
+            "INSERT OR IGNORE INTO antiraid_config (guild_id) VALUES (?)",
+            (guild_id,)
+        )
         connection.execute("""
             UPDATE antiraid_config
-            SET enabled = ?,
-                join_threshold = ?,
-                join_window = ?
-            WHERE guild_id = ?
+            SET enabled=?, join_threshold=?, join_window=?
+            WHERE guild_id=?
         """, (
             int("enabled" in request.form),
             threshold,
             window,
             guild_id
         ))
-
         connection.commit()
         connection.close()
 
@@ -1098,150 +898,163 @@ def save_antiraid(guild_id):
 
 
 # --------------------------------------------------
-# SECURITY OVERVIEW
+# ANTI-NUKE
 # --------------------------------------------------
 
-@app.route("/server/<guild_id>/security")
+@app.route("/server/<guild_id>/antinuke")
 @login_required
-def security_page(guild_id):
+def antinuke_page(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
-    automod = get_automod_config(guild_id)
-    antiraid = get_antiraid_config(guild_id)
-    antinuke = get_antinuke_config(guild_id)
-    server_config = get_server_config(guild_id)
+    config = get_config("antinuke_config", guild_id)
 
     body = """
-    <h1>Security Overview</h1>
-    <p>Review the security systems configured for {{ guild.name }}.</p>
+    <h1>Anti-Nuke Settings</h1>
+    <p>
+        Configure how many suspicious administrative actions are detected
+        within a time window before Penitent raises an alert.
+    </p>
 
-    <div class="grid">
-        <div class="stat">
-            AutoMod
-            <strong class="{{ 'status-on' if automod.enabled else 'status-off' }}">
-                {{ 'Enabled' if automod.enabled else 'Disabled' }}
-            </strong>
-            <p>Spam: {{ 'On' if automod.anti_spam else 'Off' }}</p>
-            <p>Links: {{ 'On' if automod.anti_links else 'Off' }}</p>
-            <p>Mentions: {{ 'On' if automod.anti_mentions else 'Off' }}</p>
-        </div>
+    <div class="card">
+        <form method="POST"
+              action="{{ url_for('save_antinuke', guild_id=guild_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
-        <div class="stat">
-            Anti-Raid
-            <strong class="{{ 'status-on' if antiraid.enabled else 'status-off' }}">
-                {{ 'Enabled' if antiraid.enabled else 'Disabled' }}
-            </strong>
-            <p>Threshold: {{ antiraid.join_threshold }}</p>
-            <p>Window: {{ antiraid.join_window }} seconds</p>
-            <p>Lockdown: {{ 'Active' if antiraid.lockdown_active else 'Inactive' }}</p>
-        </div>
+            <label>
+                <input type="checkbox" name="enabled"
+                    {% if config.enabled %}checked{% endif %}>
+                Enable Anti-Nuke Monitoring
+            </label>
 
-        <div class="stat">
-            Anti-Nuke
-            <strong class="{{ 'status-on' if antinuke.enabled else 'status-off' }}">
-                {{ 'Enabled' if antinuke.enabled else 'Disabled' }}
-            </strong>
-            <p>Action threshold: {{ antinuke.action_threshold }}</p>
-            <p>Action window: {{ antinuke.action_window }} seconds</p>
-        </div>
+            <label>Action Threshold</label>
+            <input type="number" name="action_threshold"
+                   min="2" max="20"
+                   value="{{ config.action_threshold }}">
 
-        <div class="stat">
-            Quarantine
-            <strong class="{{ 'status-on' if server_config.quarantine_role else 'status-off' }}">
-                {{ 'Configured' if server_config.quarantine_role else 'Not configured' }}
-            </strong>
-            <p>Role ID: {{ server_config.quarantine_role or 'None' }}</p>
-        </div>
+            <label>Detection Window (seconds)</label>
+            <input type="number" name="action_window"
+                   min="5" max="120"
+                   value="{{ config.action_window }}">
+
+            <button type="submit">Save Anti-Nuke Settings</button>
+        </form>
     </div>
 
     <div class="card">
-        <h2>Security log destination</h2>
-        <p>
-            {{ server_config.security_log_channel or
-               'No security log channel configured' }}
+        <h2>Current configuration</h2>
+        <p>Status:
+            <strong class="{{ 'on' if config.enabled else 'off' }}">
+                {{ 'Enabled' if config.enabled else 'Disabled' }}
+            </strong>
         </p>
-        <a class="button"
-           href="{{ url_for('logs_page', guild_id=guild_id) }}">
-           Configure Logging
-        </a>
+        <p>Threshold: {{ config.action_threshold }} actions</p>
+        <p>Window: {{ config.action_window }} seconds</p>
     </div>
 
     <div class="card">
-        <h2>Important</h2>
+        <h2>Important security note</h2>
         <p>
-            This overview displays stored configuration. It does not prove
-            that Discord permissions, bot intents, or hosting connectivity
-            are working correctly.
+            The current Anti-Nuke module detects and logs suspicious activity.
+            These dashboard settings do not enable automatic bans or role
+            removal. Keep protected users configured through the bot's
+            protection commands.
         </p>
     </div>
     """
 
     return render_page(
-        "Security Overview",
-        body,
-        guild_id=guild_id,
-        guild=guild,
-        automod=automod,
-        antiraid=antiraid,
-        antinuke=antinuke,
-        server_config=server_config
+        "Anti-Nuke", body, guild_id=guild_id,
+        config=config, csrf=csrf_token()
     )
 
 
+@app.route("/server/<guild_id>/antinuke/save", methods=["POST"])
+@login_required
+def save_antinuke(guild_id):
+    guild, error = check_server_access(guild_id)
+    if error:
+        return error, 403
+
+    try:
+        validate_csrf()
+
+        threshold = int(request.form.get("action_threshold", 3))
+        window = int(request.form.get("action_window", 10))
+
+        if not 2 <= threshold <= 20:
+            raise ValueError("Action threshold must be between 2 and 20.")
+
+        if not 5 <= window <= 120:
+            raise ValueError("Detection window must be between 5 and 120 seconds.")
+
+        connection = get_connection()
+        connection.execute(
+            "INSERT OR IGNORE INTO antinuke_config (guild_id) VALUES (?)",
+            (guild_id,)
+        )
+        connection.execute("""
+            UPDATE antinuke_config
+            SET enabled=?, action_threshold=?, action_window=?
+            WHERE guild_id=?
+        """, (
+            int("enabled" in request.form),
+            threshold,
+            window,
+            guild_id
+        ))
+        connection.commit()
+        connection.close()
+
+        flash("Anti-Nuke settings saved.")
+
+    except Exception as error:
+        flash(str(error))
+
+    return redirect(url_for("antinuke_page", guild_id=guild_id))
+
+
 # --------------------------------------------------
-# QUARANTINE SETTINGS
+# QUARANTINE
 # --------------------------------------------------
 
 @app.route("/server/<guild_id>/quarantine")
 @login_required
 def quarantine_page(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
     try:
         roles = get_bot_roles(guild_id)
-    except Exception as exception:
-        return f"Could not retrieve server roles: {exception}", 500
+    except Exception as error:
+        return f"Could not load roles: {error}", 500
 
-    config = get_server_config(guild_id)
-
-    # Exclude @everyone and managed integration/bot roles.
-    usable_roles = [
+    roles = [
         role for role in roles
         if role.get("name") != "@everyone"
         and not role.get("managed", False)
     ]
 
+    config = get_config("guild_config", guild_id)
+
     body = """
     <h1>Quarantine Settings</h1>
-
     <div class="card">
-        <h2>Quarantine Role</h2>
-        <p>
-            Select the role Penitent should assign when a member is quarantined.
-            The bot must have Manage Roles permission, and its highest role
-            must be above the selected role.
-        </p>
-
         <form method="POST"
               action="{{ url_for('save_quarantine', guild_id=guild_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf }}">
 
-            <label>Select Quarantine Role</label>
+            <label>Quarantine Role</label>
             <select name="quarantine_role">
                 <option value="">No role selected</option>
-
                 {% for role in roles %}
                     <option value="{{ role.id }}"
-                        {% if config.quarantine_role
-                              and config.quarantine_role|string == role.id|string %}
-                            selected
-                        {% endif %}>
+                    {% if config.quarantine_role
+                       and config.quarantine_role|string == role.id|string %}
+                        selected
+                    {% endif %}>
                         {{ role.name }}
                     </option>
                 {% endfor %}
@@ -1252,26 +1065,18 @@ def quarantine_page(guild_id):
     </div>
 
     <div class="card">
-        <h2>Channel Permissions</h2>
+        <h2>Channel permissions</h2>
         <p>
-            The dashboard only saves the role selection. It does not change
-            channel permissions automatically.
-        </p>
-        <p>
-            Configure the selected role's channel permissions in Discord.
-            Make sure quarantined members cannot use the channels or features
-            your server intends to restrict.
+            This page saves the role selection only. Configure the role's
+            channel permissions in Discord. Penitent does not automatically
+            rewrite channel permissions from this page.
         </p>
     </div>
     """
 
     return render_page(
-        "Quarantine",
-        body,
-        guild_id=guild_id,
-        roles=usable_roles,
-        config=config,
-        csrf=csrf_token()
+        "Quarantine", body, guild_id=guild_id,
+        roles=roles, config=config, csrf=csrf_token()
     )
 
 
@@ -1279,41 +1084,35 @@ def quarantine_page(guild_id):
 @login_required
 def save_quarantine(guild_id):
     guild, error = check_server_access(guild_id)
-
     if error:
         return error, 403
 
     try:
         validate_csrf()
 
-        raw_role_id = request.form.get("quarantine_role", "").strip()
-        role_id = int(raw_role_id) if raw_role_id else None
+        raw_role = request.form.get("quarantine_role", "").strip()
+        role_id = int(raw_role) if raw_role else None
 
         if role_id is not None:
             roles = get_bot_roles(guild_id)
-            valid_role_ids = {
-                int(role["id"])
-                for role in roles
+            valid_ids = {
+                int(role["id"]) for role in roles
                 if role.get("name") != "@everyone"
                 and not role.get("managed", False)
             }
 
-            if role_id not in valid_role_ids:
-                raise ValueError("That role is not a valid selectable server role.")
+            if role_id not in valid_ids:
+                raise ValueError("Invalid quarantine role.")
 
         connection = get_connection()
-
+        connection.execute(
+            "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
+            (guild_id,)
+        )
         connection.execute("""
-            INSERT OR IGNORE INTO guild_config (guild_id)
-            VALUES (?)
-        """, (guild_id,))
-
-        connection.execute("""
-            UPDATE guild_config
-            SET quarantine_role = ?
-            WHERE guild_id = ?
+            UPDATE guild_config SET quarantine_role=?
+            WHERE guild_id=?
         """, (role_id, guild_id))
-
         connection.commit()
         connection.close()
 
@@ -1326,22 +1125,92 @@ def save_quarantine(guild_id):
 
 
 # --------------------------------------------------
-# ERROR HANDLERS
+# SECURITY OVERVIEW
+# --------------------------------------------------
+
+@app.route("/server/<guild_id>/security")
+@login_required
+def security_page(guild_id):
+    guild, error = check_server_access(guild_id)
+    if error:
+        return error, 403
+
+    automod = get_config("automod_config", guild_id)
+    antiraid = get_config("antiraid_config", guild_id)
+    antinuke = get_config("antinuke_config", guild_id)
+    server_config = get_config("guild_config", guild_id)
+
+    body = """
+    <h1>Security Overview</h1>
+    <p>Security configuration for {{ guild.name }}.</p>
+
+    <div class="grid">
+        <div class="stat">
+            AutoMod
+            <strong class="{{ 'on' if automod.enabled else 'off' }}">
+                {{ 'Enabled' if automod.enabled else 'Disabled' }}
+            </strong>
+            <p>Spam: {{ 'On' if automod.anti_spam else 'Off' }}</p>
+            <p>Links: {{ 'On' if automod.anti_links else 'Off' }}</p>
+            <p>Mentions: {{ 'On' if automod.anti_mentions else 'Off' }}</p>
+        </div>
+
+        <div class="stat">
+            Anti-Raid
+            <strong class="{{ 'on' if antiraid.enabled else 'off' }}">
+                {{ 'Enabled' if antiraid.enabled else 'Disabled' }}
+            </strong>
+            <p>Threshold: {{ antiraid.join_threshold }}</p>
+            <p>Window: {{ antiraid.join_window }} seconds</p>
+        </div>
+
+        <div class="stat">
+            Anti-Nuke
+            <strong class="{{ 'on' if antinuke.enabled else 'off' }}">
+                {{ 'Enabled' if antinuke.enabled else 'Disabled' }}
+            </strong>
+            <p>Threshold: {{ antinuke.action_threshold }}</p>
+            <p>Window: {{ antinuke.action_window }} seconds</p>
+        </div>
+
+        <div class="stat">
+            Quarantine
+            <strong class="{{ 'on' if server_config.quarantine_role else 'off' }}">
+                {{ 'Configured' if server_config.quarantine_role else 'Not configured' }}
+            </strong>
+            <p>Role ID: {{ server_config.quarantine_role or 'None' }}</p>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Security Logs</h2>
+        <p>
+            {{ server_config.security_log_channel or
+               'No security log channel configured' }}
+        </p>
+        <a class="button"
+           href="{{ url_for('logs_page', guild_id=guild_id) }}">
+            Configure Logs
+        </a>
+    </div>
+    """
+
+    return render_page(
+        "Security", body, guild_id=guild_id,
+        guild=guild, automod=automod,
+        antiraid=antiraid, antinuke=antinuke,
+        server_config=server_config
+    )
+
+
+# --------------------------------------------------
+# ERROR HANDLERS AND STARTUP
 # --------------------------------------------------
 
 @app.errorhandler(404)
 def not_found(error):
     return "Page not found.", 404
 
-
-@app.errorhandler(500)
-def server_error(error):
-    return "An internal dashboard error occurred.", 500
-
-
-# --------------------------------------------------
-# STARTUP
-# --------------------------------------------------
 
 if __name__ == "__main__":
     app.run(

@@ -14,28 +14,18 @@ from config import Config
 class AutoMod(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-
-        # Message history is kept in memory.
         self.message_history = defaultdict(deque)
         self.duplicate_history = defaultdict(deque)
-
-        # Prevent repeated warnings and log spam.
         self.violation_cooldowns = {}
-        self.warning_cooldowns = {}
 
         self.spam_limit = 5
         self.spam_window = 5
         self.duplicate_limit = 3
         self.duplicate_window = 15
         self.violation_cooldown = 10
-        self.warning_cooldown = 60
 
     async def get_connection(self):
         return await aiosqlite.connect(Config.DATABASE_PATH)
-
-    # ==========================================
-    # DATABASE
-    # ==========================================
 
     async def get_config(self, guild_id):
         async with await self.get_connection() as db:
@@ -79,7 +69,7 @@ class AutoMod(commands.Cog):
         }
 
     async def update_config(self, guild_id, column, value):
-        allowed_columns = {
+        allowed = {
             "enabled",
             "anti_spam",
             "anti_links",
@@ -87,18 +77,14 @@ class AutoMod(commands.Cog):
             "max_mentions"
         }
 
-        if column not in allowed_columns:
+        if column not in allowed:
             raise ValueError("Invalid AutoMod configuration field.")
 
         await self.get_config(guild_id)
 
         async with await self.get_connection() as db:
             await db.execute(
-                f"""
-                UPDATE automod_config
-                SET {column} = ?
-                WHERE guild_id = ?
-                """,
+                f"UPDATE automod_config SET {column} = ? WHERE guild_id = ?",
                 (value, guild_id)
             )
             await db.commit()
@@ -112,15 +98,8 @@ class AutoMod(commands.Cog):
             await db.execute(
                 """
                 INSERT INTO automod_violations
-                (
-                    guild_id,
-                    user_id,
-                    channel_id,
-                    violation_type,
-                    content,
-                    created_at
-                )
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                (guild_id, user_id, channel_id, violation_type, content)
+                VALUES (?, ?, ?, ?, ?)
                 """,
                 (
                     message.guild.id,
@@ -131,10 +110,6 @@ class AutoMod(commands.Cog):
                 )
             )
             await db.commit()
-
-    # ==========================================
-    # SECURITY LOGGING
-    # ==========================================
 
     async def send_security_log(self, guild, title, description):
         security_logs = self.bot.get_cog("SecurityLogs")
@@ -182,10 +157,6 @@ class AutoMod(commands.Cog):
         except (aiosqlite.Error, discord.HTTPException):
             pass
 
-    # ==========================================
-    # EXEMPTIONS
-    # ==========================================
-
     def is_exempt(self, message):
         if not message.guild:
             return True
@@ -193,40 +164,26 @@ class AutoMod(commands.Cog):
         if message.author.bot or message.webhook_id:
             return True
 
-        if message.author.guild_permissions.administrator:
+        permissions = message.author.guild_permissions
+
+        if permissions.administrator or permissions.manage_messages:
             return True
 
-        if message.author.guild_permissions.manage_messages:
-            return True
-
-        # Do not moderate Penitent's own prefix commands.
-        prefix = Config.PREFIX
-
-        if message.content.startswith(prefix):
+        if message.content.startswith(Config.PREFIX):
             return True
 
         return False
 
-    # ==========================================
-    # SPAM DETECTION
-    # ==========================================
-
     def check_spam(self, message):
         key = (message.guild.id, message.author.id)
         now = time.monotonic()
-
         history = self.message_history[key]
 
         while history and now - history[0] > self.spam_window:
             history.popleft()
 
         history.append(now)
-
         return len(history) >= self.spam_limit
-
-    # ==========================================
-    # DUPLICATE MESSAGE DETECTION
-    # ==========================================
 
     def check_duplicate(self, message):
         key = (message.guild.id, message.author.id)
@@ -255,29 +212,17 @@ class AutoMod(commands.Cog):
 
         return duplicates >= self.duplicate_limit
 
-    # ==========================================
-    # MENTION DETECTION
-    # ==========================================
-
     def check_mentions(self, message, max_mentions):
-        unique_mentions = set()
-
-        for member in message.mentions:
-            unique_mentions.add(member.id)
-
+        unique_mentions = {member.id for member in message.mentions}
         return len(unique_mentions) > max_mentions
-
-    # ==========================================
-    # VIOLATION HANDLER
-    # ==========================================
 
     async def handle_violation(self, message, violation):
         key = (message.guild.id, message.author.id)
         now = time.monotonic()
 
-        last_violation = self.violation_cooldowns.get(key, 0)
+        last = self.violation_cooldowns.get(key, 0)
 
-        if now - last_violation < self.violation_cooldown:
+        if now - last < self.violation_cooldown:
             return
 
         self.violation_cooldowns[key] = now
@@ -290,8 +235,7 @@ class AutoMod(commands.Cog):
             await self.send_security_log(
                 message.guild,
                 "AutoMod Permission Error",
-                f"Penitent could not delete a message from "
-                f"{message.author.mention} in {message.channel.mention}."
+                f"Could not delete a message from {message.author.mention}."
             )
             return
         except discord.HTTPException:
@@ -303,8 +247,20 @@ class AutoMod(commands.Cog):
             await self.send_security_log(
                 message.guild,
                 "AutoMod Database Error",
-                "Penitent could not save an AutoMod violation."
+                "Could not save an AutoMod violation."
             )
+            return
+
+        escalation = self.bot.get_cog("WarningEscalation")
+
+        if escalation:
+            try:
+                await escalation.process_violation(
+                    message.guild,
+                    message.author
+                )
+            except (aiosqlite.Error, discord.HTTPException):
+                pass
 
         await self.send_security_log(
             message.guild,
@@ -326,10 +282,6 @@ class AutoMod(commands.Cog):
         except discord.HTTPException:
             pass
 
-    # ==========================================
-    # MESSAGE LISTENER
-    # ==========================================
-
     @commands.Cog.listener()
     async def on_message(self, message):
         if self.is_exempt(message):
@@ -340,47 +292,21 @@ class AutoMod(commands.Cog):
         if not config["enabled"]:
             return
 
-        # Spam detection
-        if config["anti_spam"]:
-            if self.check_spam(message):
-                await self.handle_violation(
-                    message,
-                    "Message spam"
-                )
-                return
+        if config["anti_spam"] and self.check_spam(message):
+            await self.handle_violation(message, "Message spam")
+            return
 
-        # Duplicate message detection
-        if config["anti_spam"]:
-            if self.check_duplicate(message):
-                await self.handle_violation(
-                    message,
-                    "Repeated messages"
-                )
-                return
+        if config["anti_spam"] and self.check_duplicate(message):
+            await self.handle_violation(message, "Repeated messages")
+            return
 
-        # Mention detection
-        if config["anti_mentions"]:
-            if self.check_mentions(
-                message,
-                config["max_mentions"]
-            ):
-                await self.handle_violation(
-                    message,
-                    "Mention spam"
-                )
-                return
+        if config["anti_mentions"] and self.check_mentions(
+            message,
+            config["max_mentions"]
+        ):
+            await self.handle_violation(message, "Mention spam")
 
-        # Link filtering is handled by cogs/antiinvite.py.
-        # Both cogs use the same automod_config.anti_links setting.
-
-    # ==========================================
-    # AUTOMOD COMMANDS
-    # ==========================================
-
-    @commands.group(
-        name="automod",
-        invoke_without_command=True
-    )
+    @commands.group(name="automod", invoke_without_command=True)
     @commands.has_permissions(manage_guild=True)
     async def automod(self, ctx):
         config = await self.get_config(ctx.guild.id)
@@ -392,36 +318,23 @@ class AutoMod(commands.Cog):
 
         embed.add_field(
             name="Status",
-            value="Enabled" if config["enabled"] else "Disabled",
-            inline=True
+            value="Enabled" if config["enabled"] else "Disabled"
         )
-
         embed.add_field(
             name="Anti-Spam",
-            value="Enabled" if config["anti_spam"] else "Disabled",
-            inline=True
+            value="Enabled" if config["anti_spam"] else "Disabled"
         )
-
         embed.add_field(
             name="Anti-Links",
-            value="Enabled" if config["anti_links"] else "Disabled",
-            inline=True
+            value="Enabled" if config["anti_links"] else "Disabled"
         )
-
         embed.add_field(
             name="Anti-Mentions",
-            value="Enabled" if config["anti_mentions"] else "Disabled",
-            inline=True
+            value="Enabled" if config["anti_mentions"] else "Disabled"
         )
-
         embed.add_field(
             name="Mention Limit",
-            value=str(config["max_mentions"]),
-            inline=True
-        )
-
-        embed.set_footer(
-            text="Penitent Moderation System"
+            value=str(config["max_mentions"])
         )
 
         await ctx.send(embed=embed)
@@ -429,24 +342,14 @@ class AutoMod(commands.Cog):
     @automod.command(name="enable")
     @commands.has_permissions(manage_guild=True)
     async def automod_enable(self, ctx):
-        await self.update_config(
-            ctx.guild.id,
-            "enabled",
-            1
-        )
-
-        await ctx.send("✅ AutoMod has been enabled.")
+        await self.update_config(ctx.guild.id, "enabled", 1)
+        await ctx.send("✅ AutoMod enabled.")
 
     @automod.command(name="disable")
     @commands.has_permissions(manage_guild=True)
     async def automod_disable(self, ctx):
-        await self.update_config(
-            ctx.guild.id,
-            "enabled",
-            0
-        )
-
-        await ctx.send("❌ AutoMod has been disabled.")
+        await self.update_config(ctx.guild.id, "enabled", 0)
+        await ctx.send("❌ AutoMod disabled.")
 
     @automod.command(name="spam")
     @commands.has_permissions(manage_guild=True)
@@ -454,19 +357,14 @@ class AutoMod(commands.Cog):
         state = state.lower()
 
         if state not in ("on", "off"):
-            return await ctx.send(
-                "Usage: `?automod spam on/off`"
-            )
+            return await ctx.send("Usage: `?automod spam on/off`")
 
         await self.update_config(
             ctx.guild.id,
             "anti_spam",
-            1 if state == "on" else 0
+            int(state == "on")
         )
-
-        await ctx.send(
-            f"✅ Anti-spam is now **{state}**."
-        )
+        await ctx.send(f"Anti-spam is now **{state}**.")
 
     @automod.command(name="links")
     @commands.has_permissions(manage_guild=True)
@@ -474,37 +372,27 @@ class AutoMod(commands.Cog):
         state = state.lower()
 
         if state not in ("on", "off"):
-            return await ctx.send(
-                "Usage: `?automod links on/off`"
-            )
+            return await ctx.send("Usage: `?automod links on/off`")
 
         await self.update_config(
             ctx.guild.id,
             "anti_links",
-            1 if state == "on" else 0
+            int(state == "on")
         )
-
-        await ctx.send(
-            f"✅ Anti-links is now **{state}**."
-        )
+        await ctx.send(f"Anti-links is now **{state}**.")
 
     @automod.command(name="mentions")
     @commands.has_permissions(manage_guild=True)
     async def automod_mentions(self, ctx, limit: int):
         if not 1 <= limit <= 50:
-            return await ctx.send(
-                "❌ Mention limit must be between 1 and 50."
-            )
+            return await ctx.send("Mention limit must be between 1 and 50.")
 
         await self.update_config(
             ctx.guild.id,
             "max_mentions",
             limit
         )
-
-        await ctx.send(
-            f"✅ Maximum mentions set to **{limit}**."
-        )
+        await ctx.send(f"Mention limit set to **{limit}**.")
 
     @automod.command(name="mentionfilter")
     @commands.has_permissions(manage_guild=True)
@@ -519,12 +407,9 @@ class AutoMod(commands.Cog):
         await self.update_config(
             ctx.guild.id,
             "anti_mentions",
-            1 if state == "on" else 0
+            int(state == "on")
         )
-
-        await ctx.send(
-            f"✅ Mention filter is now **{state}**."
-        )
+        await ctx.send(f"Mention filter is now **{state}**.")
 
 
 async def setup(bot):

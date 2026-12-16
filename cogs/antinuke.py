@@ -22,7 +22,7 @@ class AntiNuke(commands.Cog):
     async def get_connection(self):
         return await aiosqlite.connect(Config.DATABASE_PATH)
 
-    async def get_config(self, guild_id):
+    async def initialize_tables(self):
         async with await self.get_connection() as db:
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS antinuke_config (
@@ -33,6 +33,35 @@ class AntiNuke(commands.Cog):
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS antinuke_protected (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS antinuke_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    executor_id INTEGER NOT NULL,
+                    target_id INTEGER,
+                    action TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_antinuke_events_guild
+                ON antinuke_events(guild_id, id)
+            """)
+
+            await db.commit()
+
+    async def get_config(self, guild_id):
+        async with await self.get_connection() as db:
             await db.execute("""
                 INSERT OR IGNORE INTO antinuke_config
                 (guild_id, enabled, action_threshold, action_window)
@@ -61,15 +90,6 @@ class AntiNuke(commands.Cog):
 
         async with await self.get_connection() as db:
             await db.execute("""
-                CREATE TABLE IF NOT EXISTS antinuke_config (
-                    guild_id INTEGER PRIMARY KEY,
-                    enabled INTEGER DEFAULT 0,
-                    action_threshold INTEGER DEFAULT 3,
-                    action_window INTEGER DEFAULT 10
-                )
-            """)
-
-            await db.execute("""
                 INSERT OR IGNORE INTO antinuke_config (guild_id)
                 VALUES (?)
             """, (guild_id,))
@@ -83,14 +103,6 @@ class AntiNuke(commands.Cog):
 
     async def is_protected(self, guild_id, user_id):
         async with await self.get_connection() as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS antinuke_protected (
-                    guild_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, user_id)
-                )
-            """)
-
             cursor = await db.execute("""
                 SELECT 1 FROM antinuke_protected
                 WHERE guild_id = ? AND user_id = ?
@@ -100,14 +112,6 @@ class AntiNuke(commands.Cog):
 
     async def protect_user(self, guild_id, user_id):
         async with await self.get_connection() as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS antinuke_protected (
-                    guild_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, user_id)
-                )
-            """)
-
             await db.execute("""
                 INSERT OR IGNORE INTO antinuke_protected
                 (guild_id, user_id)
@@ -125,6 +129,62 @@ class AntiNuke(commands.Cog):
 
             await db.commit()
             return cursor.rowcount > 0
+
+    async def save_event(
+        self,
+        guild_id,
+        executor_id,
+        target_id,
+        action
+    ):
+        timestamp = discord.utils.utcnow().isoformat()
+
+        async with await self.get_connection() as db:
+            await db.execute("""
+                INSERT INTO antinuke_events (
+                    guild_id,
+                    executor_id,
+                    target_id,
+                    action,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                guild_id,
+                executor_id,
+                target_id,
+                action,
+                timestamp
+            ))
+
+            # Keep only the newest 500 events for each server.
+            await db.execute("""
+                DELETE FROM antinuke_events
+                WHERE guild_id = ?
+                AND id NOT IN (
+                    SELECT id
+                    FROM antinuke_events
+                    WHERE guild_id = ?
+                    ORDER BY id DESC
+                    LIMIT 500
+                )
+            """, (guild_id, guild_id))
+
+            await db.commit()
+
+    async def get_event_history(self, guild_id, limit=10):
+        limit = max(1, min(limit, 25))
+
+        async with await self.get_connection() as db:
+            cursor = await db.execute("""
+                SELECT id, executor_id, target_id, action, created_at
+                FROM antinuke_events
+                WHERE guild_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            """, (guild_id, limit))
+
+            return await cursor.fetchall()
 
     # --------------------------------------------------
     # SECURITY LOGGING
@@ -178,7 +238,9 @@ class AntiNuke(commands.Cog):
     # --------------------------------------------------
 
     async def find_audit_entry(self, guild, action, target_id):
-        if not guild.me.guild_permissions.view_audit_log:
+        me = guild.me
+
+        if not me or not me.guild_permissions.view_audit_log:
             return None
 
         try:
@@ -235,6 +297,14 @@ class AntiNuke(commands.Cog):
         if await self.is_protected(guild.id, executor.id):
             return
 
+        # Save each matched action for later review.
+        await self.save_event(
+            guild.id,
+            executor.id,
+            target.id,
+            action_name
+        )
+
         now = time.monotonic()
         key = (guild.id, executor.id)
         history = self.action_history[key]
@@ -259,7 +329,7 @@ class AntiNuke(commands.Cog):
             "Potential Anti-Nuke Activity",
             (
                 f"**Executor:** {executor.mention} (`{executor.id}`)\n"
-                f"**Action:** {action_name}\n"
+                f"**Latest action:** {action_name}\n"
                 f"**Recent actions:** {len(history)}\n"
                 f"**Threshold:** {threshold} actions "
                 f"within {window} seconds\n\n"
@@ -329,8 +399,6 @@ class AntiNuke(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member):
-        # A member leaving is not necessarily a kick.
-        # Only a matching kick audit entry is counted.
         await self.process_action(
             member.guild,
             discord.AuditLogAction.kick,
@@ -340,8 +408,8 @@ class AntiNuke(commands.Cog):
 
     @commands.Cog.listener()
     async def on_webhooks_update(self, channel):
-        # Discord does not identify the exact webhook action
-        # or executor in this gateway event.
+        # The gateway event does not identify the exact action
+        # or executor, so no attribution is attempted here.
         return
 
     # --------------------------------------------------
@@ -375,16 +443,12 @@ class AntiNuke(commands.Cog):
             name="Detection Window",
             value=f"{window} seconds"
         )
-
         embed.add_field(
             name="Monitoring",
-            value=(
-                "Channels, roles, bans and kicks"
-            ),
+            value="Channels, roles, bans and kicks",
             inline=False
         )
 
-        embed.set_footer(text="Penitent Security System")
         await ctx.send(embed=embed)
 
     @antinuke.command(name="on")
@@ -491,14 +555,8 @@ class AntiNuke(commands.Cog):
             name="Monitoring",
             value="Enabled" if enabled else "Disabled"
         )
-        embed.add_field(
-            name="Threshold",
-            value=str(threshold)
-        )
-        embed.add_field(
-            name="Window",
-            value=f"{window}s"
-        )
+        embed.add_field(name="Threshold", value=str(threshold))
+        embed.add_field(name="Window", value=f"{window}s")
         embed.add_field(
             name="Protected Users",
             value=str(row[0] if row else 0)
@@ -506,6 +564,48 @@ class AntiNuke(commands.Cog):
 
         await ctx.send(embed=embed)
 
+    @commands.command(name="nukehistory")
+    @commands.has_guild_permissions(manage_guild=True)
+    async def nuke_history(self, ctx, amount: int = 10):
+        if not 1 <= amount <= 25:
+            return await ctx.send(
+                "Choose between 1 and 25 records."
+            )
+
+        rows = await self.get_event_history(
+            ctx.guild.id,
+            amount
+        )
+
+        if not rows:
+            return await ctx.send(
+                "No Anti-Nuke events have been recorded."
+            )
+
+        embed = discord.Embed(
+            title="Anti-Nuke Event History",
+            color=discord.Color.orange()
+        )
+
+        for event_id, executor_id, target_id, action, created_at in rows:
+            embed.add_field(
+                name=f"Event #{event_id} · {action}",
+                value=(
+                    f"**Executor:** <@{executor_id}> (`{executor_id}`)\n"
+                    f"**Target ID:** `{target_id or 'Unknown'}`\n"
+                    f"**Recorded:** `{created_at}`"
+                ),
+                inline=False
+            )
+
+        embed.set_footer(
+            text="Showing the latest recorded Anti-Nuke events"
+        )
+
+        await ctx.send(embed=embed)
+
 
 async def setup(bot):
-    await bot.add_cog(AntiNuke(bot))
+    cog = AntiNuke(bot)
+    await cog.initialize_tables()
+    await bot.add_cog(cog)

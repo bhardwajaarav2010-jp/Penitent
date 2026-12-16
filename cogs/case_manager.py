@@ -68,7 +68,7 @@ class CaseManager(commands.Cog):
             )
 
             if duration:
-                description += f"\n**Duration:** {duration} seconds"
+                description += f"\n**Duration:** {duration}"
 
             embed.add_field(
                 name=f"Case #{case_id}",
@@ -128,7 +128,7 @@ class CaseManager(commands.Cog):
         if duration:
             embed.add_field(
                 name="Duration",
-                value=f"{duration} seconds",
+                value=str(duration),
                 inline=True
             )
 

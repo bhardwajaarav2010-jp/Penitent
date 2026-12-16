@@ -1,4 +1,6 @@
 
+import asyncio
+
 import discord
 from discord.ext import commands
 
@@ -215,7 +217,7 @@ class RoleManagement(commands.Cog):
                 timeout=20,
                 check=check
             )
-        except TimeoutError:
+        except asyncio.TimeoutError:
             return await confirmation.edit(
                 content="⌛ Role deletion cancelled."
             )

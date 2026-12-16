@@ -6,7 +6,9 @@ import discord
 from urllib.parse import urlparse
 from discord.ext import commands
 
+import database
 from config import Config
+from utils import is_bot_command
 
 
 class AntiLinks(commands.Cog):
@@ -159,12 +161,22 @@ class AntiLinks(commands.Cog):
         if message.author.bot or message.webhook_id:
             return
 
+        if not isinstance(message.author, discord.Member):
+            return
+
         permissions = message.author.guild_permissions
 
         if permissions.administrator or permissions.manage_messages:
             return
 
-        if message.content.startswith(Config.PREFIX):
+        if is_bot_command(self.bot, message):
+            return
+
+        if await database.is_channel_exempt(
+            message.guild.id,
+            message.channel.id,
+            "links"
+        ):
             return
 
         enabled, anti_links = await self.get_settings(

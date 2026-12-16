@@ -1,4 +1,6 @@
 
+from datetime import timedelta
+
 import discord
 from discord.ext import commands
 
@@ -160,11 +162,7 @@ class Moderation(commands.Cog):
             await ctx.send("Timeout duration must be between 1 and 40,320 minutes.")
             return
 
-        try:
-            duration = discord.utils.utcnow() + discord.timedelta(minutes=minutes)
-        except AttributeError:
-            from datetime import timedelta
-            duration = discord.utils.utcnow() + timedelta(minutes=minutes)
+        duration = discord.utils.utcnow() + timedelta(minutes=minutes)
 
         try:
             await member.timeout(
@@ -365,9 +363,9 @@ class Moderation(commands.Cog):
     @commands.command(name="case")
     @commands.has_guild_permissions(moderate_members=True)
     async def case(self, ctx, case_id: int):
-        record = await database.get_case(case_id)
+        record = await database.get_case(case_id, ctx.guild.id)
 
-        if not record or record[1] != ctx.guild.id:
+        if not record:
             await ctx.send("That case does not exist in this server.")
             return
 

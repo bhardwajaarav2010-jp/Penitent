@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands
 
 import database
-from config import Config
+from utils import is_bot_command
 
 
 class AutoMod(commands.Cog):
@@ -29,7 +29,7 @@ class AutoMod(commands.Cog):
             member.bot
             or member.guild_permissions.administrator
             or member.guild_permissions.manage_messages
-            or message.content.startswith(Config.PREFIX)
+            or is_bot_command(self.bot, message)
         )
 
     async def record_violation(self, message, violation_type):

@@ -1,4 +1,5 @@
 
+import asyncio
 import time
 from collections import defaultdict, deque
 
@@ -285,6 +286,15 @@ class AntiNuke(commands.Cog):
             action,
             target.id
         )
+
+        if not entry:
+            # The audit log entry can arrive slightly after the event.
+            await asyncio.sleep(1.5)
+            entry = await self.find_audit_entry(
+                guild,
+                action,
+                target.id
+            )
 
         if not entry or not entry.user:
             return
